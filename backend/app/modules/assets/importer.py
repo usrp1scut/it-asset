@@ -7,8 +7,17 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.modules.assets.matching import build_dept_index, build_user_index, name_key
-from app.modules.assets.migration import HEADER_ALIASES, clean_row
-from app.modules.assets.models import Asset
+from app.modules.assets.migration import (
+    CLASS_LABELS,
+    HEADER_ALIASES,
+    KNOWN_PREFIXES,
+    PREFIX_CLASS,
+    STATUS_LABELS,
+    CleanedRow,
+    clean_row,
+    code_prefix,
+)
+from app.modules.assets.models import Asset, AssetType
 from app.modules.assets.service import generate_asset_code
 
 _MUTABLE = (
@@ -82,13 +91,74 @@ def parse_workbook(content: bytes) -> list[dict]:
     return out
 
 
+class _TypeIndex:
+    """库里配置的资产类型(名称 → 类型),类别/前缀以它为准。"""
+
+    def __init__(self, db: Session):
+        types = db.scalars(select(AssetType)).all()
+        self.by_name = {t.name.strip().lower(): t for t in types if t.name}
+        self.by_prefix: dict[str, list[AssetType]] = {}
+        for t in types:
+            self.by_prefix.setdefault(t.code_prefix.upper(), []).append(t)
+        # 长名优先,避免「网络设备」被更短的「网络」抢先命中
+        self._names = sorted(self.by_name.items(), key=lambda kv: -len(kv[0]))
+
+    def resolve(self, text: str | None, prefix: str, type_unknown: bool) -> AssetType | None:
+        if text:
+            key = text.strip().lower()
+            if key in self.by_name:
+                return self.by_name[key]
+            for name, t in self._names:
+                if name in key:
+                    return t
+        if not type_unknown:  # 关键词表命中:前缀唯一对应一个库内类型时挂上
+            cands = self.by_prefix.get(prefix.upper(), [])
+            if len(cands) == 1:
+                return cands[0]
+        return None
+
+
+    def by_code_prefix(self, prefix: str, cls) -> AssetType | None:
+        cands = self.by_prefix.get(prefix, [])
+        if len(cands) > 1 and cls is not None:
+            cands = [t for t in cands if t.asset_class == cls]
+        return cands[0] if len(cands) == 1 else None
+
+
+def _apply_type(cleaned: CleanedRow, types: _TypeIndex) -> None:
+    data = cleaned.data
+    t = types.resolve(cleaned.type_text, cleaned.prefix, cleaned.type_unknown)
+    if t is None and cleaned.type_unknown and not cleaned.type_text:
+        # 旧版导出没有「类型」列:从资产编号前缀(SW-0003 → SW)推断
+        p = code_prefix(data.get("asset_code"))
+        if p:
+            t = types.by_code_prefix(p, cleaned.class_explicit)
+            if t is None and p in KNOWN_PREFIXES:
+                cleaned.prefix = p
+                cleaned.type_unknown = False
+                if cleaned.class_explicit is None:
+                    data["asset_class"] = PREFIX_CLASS[p]
+                    cleaned.provided.add("asset_class")
+    if t is not None:
+        data["asset_type_id"] = t.id
+        cleaned.provided.add("asset_type_id")
+        cleaned.prefix = t.code_prefix
+        cleaned.type_unknown = False
+        if cleaned.class_explicit is not None and cleaned.class_explicit != t.asset_class:
+            cleaned.flag("类别与资产类型不一致,已按类型设置")
+        data["asset_class"] = t.asset_class  # 类型是类别的唯一真相源
+        cleaned.provided.add("asset_class")
+
+
 def import_rows(db: Session, rows: list[dict], operator_id: int | None) -> dict:
     created = updated = needs_review = 0
     users = build_user_index(db)
     depts = build_dept_index(db)
+    types = _TypeIndex(db)
 
     for row in rows:
         cleaned = clean_row(row)
+        _apply_type(cleaned, types)
         data = cleaned.data
 
         # fuzzy owner/department resolve; unresolved -> needs_review.
@@ -105,7 +175,6 @@ def import_rows(db: Session, rows: list[dict], operator_id: int | None) -> dict:
             else:
                 cleaned.flag("部门待匹配")
 
-        data["needs_review"] = cleaned.needs_review
         code = data.pop("asset_code", None)
 
         existing: Asset | None = None
@@ -116,9 +185,14 @@ def import_rows(db: Session, rows: list[dict], operator_id: int | None) -> dict:
         if existing is None and code:
             existing = db.scalar(select(Asset).where(Asset.asset_code == code))
 
+        # 新建时类型认不出要待核;更新已有资产且没给类型,则保留原类型不打标。
+        if cleaned.type_unknown and (existing is None or cleaned.type_text):
+            cleaned.flag("类型无法识别")
+        data["needs_review"] = cleaned.needs_review
+
         if existing is not None:
-            for k in _MUTABLE:
-                if k in data and data[k] is not None:
+            for k in (*_MUTABLE, "asset_type_id"):
+                if k in cleaned.provided:
                     setattr(existing, k, data[k])
             if data.get("owner_user_id"):
                 existing.owner_user_id = data["owner_user_id"]
@@ -143,8 +217,10 @@ def import_rows(db: Session, rows: list[dict], operator_id: int | None) -> dict:
             "total": len(rows)}
 
 
+# 表头与导入识别的列名一致,导出的表可以直接改完再导回来。
 _EXPORT_COLS = [
     ("资产编号", "asset_code"),
+    ("类型", "type_name"),
     ("类别", "asset_class"),
     ("品牌型号", "brand_model"),
     ("配置", "spec"),
@@ -152,7 +228,7 @@ _EXPORT_COLS = [
     ("旧编号", "legacy_code"),
     ("状态", "status"),
     ("使用人", "owner_name"),
-    ("部门", "department_name"),
+    ("所属部门", "department_name"),
     ("采购日期", "purchase_date"),
     ("原值", "purchase_price"),
     ("报废候选", "scrap_candidate"),
@@ -161,20 +237,31 @@ _EXPORT_COLS = [
 ]
 
 
+def _export_cell(a: Asset, attr: str, type_names: dict[int, str]) -> str:
+    if attr == "type_name":
+        return type_names.get(a.asset_type_id, "") if a.asset_type_id else ""
+    v = getattr(a, attr)
+    if v is None:
+        return ""
+    if attr == "status":
+        return STATUS_LABELS.get(v, str(v))
+    if attr == "asset_class":
+        return CLASS_LABELS.get(v, str(v))
+    if isinstance(v, bool):
+        return "是" if v else "否"
+    return str(v)
+
+
 def export_workbook(db: Session) -> bytes:
     wb = Workbook()
     ws = wb.active
     ws.title = "资产台账"
     ws.append([c[0] for c in _EXPORT_COLS])
+    type_names = {t.id: t.name for t in db.scalars(select(AssetType))}
     for a in db.scalars(
         select(Asset).where(Asset.deleted_at.is_(None)).order_by(Asset.id)
     ):
-        ws.append(
-            [
-                "" if getattr(a, attr) is None else str(getattr(a, attr))
-                for _, attr in _EXPORT_COLS
-            ]
-        )
+        ws.append([_export_cell(a, attr, type_names) for _, attr in _EXPORT_COLS])
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
