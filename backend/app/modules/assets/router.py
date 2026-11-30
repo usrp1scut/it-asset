@@ -1,6 +1,7 @@
 import io
 import uuid
 from datetime import UTC, datetime
+from typing import Literal
 
 import segno
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
@@ -107,7 +108,7 @@ def list_assets(
     q: str | None = None,
     fields: str | None = None,
     regex: bool = False,
-    needs_review: bool | None = None,
+    issue: Literal["any", "owner_unbound", "type_missing"] | None = None,
     scrap_candidate: bool | None = None,
     page: int = 1,
     size: int = 20,
@@ -119,7 +120,7 @@ def list_assets(
         total, rows = service.list_assets(
             db, status=status_, asset_class=asset_class, type_id=type_id,
             department_id=department_id, q=q, fields=field_list, regex=regex,
-            needs_review=needs_review, scrap_candidate=scrap_candidate, page=page, size=size,
+            issue=issue, scrap_candidate=scrap_candidate, page=page, size=size,
         )
     except DataError as e:
         # Invalid user-supplied regex → POSIX engine errors. Roll back the
@@ -162,7 +163,7 @@ async def import_assets(
     db: Session = Depends(get_db),
     user: User = Depends(it_admin),
 ):
-    """Phase 0 — 导入云文档/Excel(容脏,脏数据进 needs_review,不卡门)。"""
+    """Phase 0 — 导入云文档/Excel(容脏,不卡门;认不出的值逐条列进 warnings)。"""
     content = await file.read()
     rows = importer.parse_workbook(content)
     summary = importer.import_rows(db, rows, user.id)
@@ -259,8 +260,8 @@ def migration_stats(db: Session = Depends(get_db), _: User = Depends(staff)):
 
 @router.post("/rematch")
 def rematch(db: Session = Depends(get_db), user: User = Depends(it_admin)):
-    """Re-resolve owner/department on needs_review assets (post contact-sync)."""
-    summary = importer.rematch_dirty(db)
+    """Re-resolve free-text owner/department against the directory (post contact-sync)."""
+    summary = importer.rematch_unlinked(db)
     write_audit(db, actor_user_id=user.id, action="asset.rematch",
                 resource_type="asset", payload=summary)
     return summary

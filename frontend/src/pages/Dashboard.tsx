@@ -32,7 +32,7 @@ interface Overview {
     idle_count: number
     maintenance_count: number
     scrapped_count: number
-    needs_review_count: number
+    incomplete_count: number
   }
   status_distribution: { status: string; count: number }[]
   trends: { assignment: number[]; return: number[]; repair: number[] }

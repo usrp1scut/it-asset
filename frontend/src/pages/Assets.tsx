@@ -13,6 +13,7 @@ import {
   Table,
   Tabs,
   Tag,
+  Tooltip,
   Upload,
   message,
 } from 'antd'
@@ -21,6 +22,11 @@ import type { ColumnsType } from 'antd/es/table'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '../api/client'
 import type { Asset, AssetListResponse, AssetStatus } from '../features/assets/types'
+import {
+  ISSUE_FILTER_OPTIONS,
+  ISSUE_META,
+  type ImportSummary,
+} from '../features/assets/issues'
 import StatusBadge from '../features/assets/StatusBadge'
 import AssetDrawer from '../features/assets/AssetDrawer'
 import LabelsPrintModal from '../features/assets/LabelsPrintModal'
@@ -62,7 +68,8 @@ export default function Assets() {
       setParams(params, { replace: true })
     }
   }, [params, setParams])
-  const [needsReview, setNeedsReview] = useState(false)
+  // 信息缺口筛选:'' = 不筛;'any' = 任一缺口;或具体缺口码
+  const [issue, setIssue] = useState('')
   // Treat the search box as a POSIX regex (case-insensitive) instead of a
   // plain substring match.
   const [regex, setRegex] = useState(false)
@@ -125,7 +132,7 @@ export default function Assets() {
   })
 
   const { data, isLoading, error } = useQuery<AssetListResponse>({
-    queryKey: ['assets', status, q, regex, searchFields, page, needsReview],
+    queryKey: ['assets', status, q, regex, searchFields, page, issue],
     retry: false, // an invalid regex is a 400 — don't hammer it
     queryFn: async () =>
       (
@@ -139,7 +146,7 @@ export default function Assets() {
                 ? searchFields.join(',')
                 : undefined,
             regex: regex || undefined,
-            needs_review: needsReview || undefined,
+            issue: issue || undefined,
             page,
             size,
           },
@@ -207,7 +214,11 @@ export default function Assets() {
       render: (_, r) => (
         <>
           {r.scrap_candidate && <Tag color="error">报废候选</Tag>}
-          {r.needs_review && <Tag color="warning">待核</Tag>}
+          {r.issues.map((i) => (
+            <Tooltip key={i} title={ISSUE_META[i].hint}>
+              <Tag color="warning">{ISSUE_META[i].label}</Tag>
+            </Tooltip>
+          ))}
         </>
       ),
     },
@@ -228,10 +239,36 @@ export default function Assets() {
               const fd = new FormData()
               fd.append('file', file as Blob)
               try {
-                const { data: s } = await api.post('/assets/import', fd)
-                message.success(
-                  `导入完成:新增 ${s.created} · 更新 ${s.updated} · 待核 ${s.needs_review}`,
-                )
+                const { data: s } = await api.post<ImportSummary>('/assets/import', fd)
+                const head = `新增 ${s.created} · 更新 ${s.updated} · 信息不全 ${s.incomplete}`
+                if (s.warnings.length) {
+                  // 认不出/对不上的值照样入库了,当场把清单给操作人核对
+                  const shown = s.warnings.slice(0, 100)
+                  Modal.warning({
+                    title: `导入完成,有 ${s.warnings.length} 条需要留意`,
+                    width: 640,
+                    content: (
+                      <div>
+                        <div style={{ marginBottom: 8, color: 'var(--text-2)' }}>{head}</div>
+                        <div style={{ maxHeight: 360, overflow: 'auto', fontSize: 13 }}>
+                          {shown.map((w) => (
+                            <div key={w.asset_code} style={{ padding: '4px 0' }}>
+                              <span className="text-mono">{w.asset_code}</span>
+                              {w.brand_model ? ` ${w.brand_model}` : ''}:{w.messages.join(';')}
+                            </div>
+                          ))}
+                          {s.warnings.length > shown.length && (
+                            <div style={{ color: 'var(--text-2)' }}>
+                              …还有 {s.warnings.length - shown.length} 条
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    ),
+                  })
+                } else {
+                  message.success(`导入完成:${head}`)
+                }
                 qc.invalidateQueries({ queryKey: ['assets'] })
                 onSuccess?.(s)
               } catch (e) {
@@ -316,20 +353,18 @@ export default function Assets() {
         >
           正则
         </Tag.CheckableTag>
-        <Tag.CheckableTag
-          checked={needsReview}
-          onChange={(c) => {
-            setNeedsReview(c)
+        <Select
+          allowClear
+          value={issue || undefined}
+          onChange={(v) => {
+            setIssue(v ?? '')
             setPage(1)
           }}
-          style={{
-            border: '1px solid var(--border)',
-            padding: '4px 10px',
-            fontSize: 13,
-          }}
-        >
-          仅看待核
-        </Tag.CheckableTag>
+          options={ISSUE_FILTER_OPTIONS}
+          placeholder="信息完整度"
+          style={{ width: 150 }}
+          title="只看缺信息、需要补的资产;补齐后自动移出"
+        />
       </Space>
       {error && (
         <div style={{ color: '#F53F3F', fontSize: 12, marginBottom: 12 }}>

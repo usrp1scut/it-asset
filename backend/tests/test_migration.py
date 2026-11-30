@@ -115,7 +115,8 @@ def test_import_roundtrip():
     s = r.json()
     assert s["total"] == 3
     assert s["created"] == 3
-    assert s["needs_review"] >= 2  # 实习生未匹配 + 部门待匹配
+    msgs = [m for w in s["warnings"] for m in w["messages"]]
+    assert any("实习生" in m for m in msgs)  # 使用人没匹配上 → 当场提示,不落标记
 
     # the dirty laptop row -> legacy_code + scrap_candidate
     lst = client.get(f"/api/assets?scrap_candidate=true&q={lenovo}", headers=h).json()
@@ -131,7 +132,7 @@ def test_import_roundtrip():
     assert net["asset_code"].startswith("NET-")
 
 
-def test_rematch_clears_after_user_appears():
+def test_rematch_links_after_user_appears():
     import uuid
 
     from app.main import app
@@ -145,7 +146,7 @@ def test_rematch_clears_after_user_appears():
     h = {"Authorization": f"Bearer {tok}"}
 
     who = f"责任人{uuid.uuid4().hex[:6]}"
-    # import while no such user exists -> owner unmatched -> needs_review
+    # import while no such user exists -> owner unmatched -> 使用人未绑定
     content = _xlsx([["", "PC", "联想", "x", f"SNR-{uuid.uuid4().hex[:8]}",
                        "", who, "在用", "", "", ""]])
     client.post(
@@ -155,7 +156,7 @@ def test_rematch_clears_after_user_appears():
         headers=h,
     )
     before = client.get(f"/api/assets?q={who}", headers=h).json()["items"][0]
-    assert before["needs_review"] is True
+    assert "owner_unbound" in before["issues"]
     assert before["owner_user_id"] is None
 
     # the matching Lark user now exists
@@ -166,7 +167,7 @@ def test_rematch_clears_after_user_appears():
 
     after = client.get(f"/api/assets?q={who}", headers=h).json()["items"][0]
     assert after["owner_user_id"] is not None
-    assert after["needs_review"] is False
+    assert "owner_unbound" not in after["issues"]
 
 
 def _client_admin():
@@ -254,11 +255,11 @@ def test_reimport_legacy_enum_values_and_blank_cells():
     ws.append(["", "infrastructure", f"锐捷 {rid}", sn, "in_use", ""])
     buf = io.BytesIO()
     wb.save(buf)
-    _upload(client, h, buf.getvalue())
+    s = _upload(client, h, buf.getvalue())
+    assert s["warnings"] == []  # 旧格式的值都认得,没给类型也不该报
     a = client.get(f"/api/assets?q={sn}", headers=h).json()["items"][0]
     assert a["status"] == "in_use"
     assert a["asset_class"] == "infrastructure"
-    assert a["needs_review"] is False
 
     # 状态/类型留空:保留原值
     _upload(client, h, _xlsx([["", "", f"锐捷 {rid} v2", "", sn, "", "", "", "", "", ""]]))
@@ -309,7 +310,7 @@ def test_import_legacy_export_format():
     assert a["legacy_code"] == "gw-9"
     assert a["scrap_candidate"] is True
     assert a["purchase_date"] == "2025-01-15"
-    assert a["needs_review"] is False
+    assert a["issues"] == []
     n = client.get(f"/api/assets?q={sn_net}", headers=h).json()["items"][0]
     assert n["asset_class"] == "infrastructure"
     assert n["status"] == "maintenance"
@@ -325,3 +326,67 @@ def test_import_legacy_export_format():
     assert a["status"] == "in_use"
     assert a["asset_class"] == "infrastructure"
     assert a["asset_type_id"] == t["id"]
+
+
+def test_issues_derived_filterable_and_self_clearing():
+    """信息缺口按数据实时推导:能按缺口筛,补齐后自动消失,报废的不算。"""
+    import uuid
+
+    client, h = _client_admin()
+    rid = uuid.uuid4().hex[:8]
+    tname = f"缺口测试本-{rid}"
+    # 独有前缀:测试共用一个库,别跟 PC 等种子类型撞前缀(会让按前缀回填变歧义)
+    t = client.post("/api/asset-types", json={
+        "name": tname, "code_prefix": f"Q{rid[:5].upper()}", "asset_class": "personal",
+    }, headers=h).json()
+
+    # 在用 + 使用人对不上飞书账号 → 使用人未绑定
+    sn_owner = f"ISS-{rid}-O"
+    who = f"查无此人{rid}"
+    s = _upload(client, h, _xlsx([
+        ["", tname, f"本 {rid}", "", sn_owner, "", who, "在用", "", "", ""],
+    ]))
+    assert s["incomplete"] == 1
+    assert any(who in m for w in s["warnings"] for m in w["messages"])
+    a = client.get(f"/api/assets?q={sn_owner}", headers=h).json()["items"][0]
+    assert a["issues"] == ["owner_unbound"]
+
+    def hits(issue: str, sn: str) -> int:
+        return client.get(f"/api/assets?issue={issue}&q={sn}", headers=h).json()["total"]
+
+    assert hits("owner_unbound", sn_owner) == 1
+    assert hits("any", sn_owner) == 1
+    assert hits("type_missing", sn_owner) == 0
+    assert client.get("/api/assets?issue=bogus", headers=h).status_code == 422
+
+    # 转移给真人 → 缺口消失
+    emp = client.post("/api/auth/dev-login", json={
+        "email": f"iss-{rid}@c.com", "name": f"员工{rid}",
+    }).json()["user"]
+    r = client.post(f"/api/assets/{a['asset_code']}/transfer",
+                    json={"to_user_id": emp["id"]}, headers=h)
+    assert r.status_code == 200, r.text
+    assert r.json()["issues"] == []
+    assert hits("any", sn_owner) == 0
+
+    # 没挂类型 → 类型未设置;改类型后消失
+    sn_type = f"ISS-{rid}-T"
+    b = client.post("/api/assets", json={
+        "asset_class": "personal", "prefix": "PC", "serial_number": sn_type,
+    }, headers=h).json()
+    assert b["issues"] == ["type_missing"]
+    assert hits("type_missing", sn_type) == 1
+    r = client.post(f"/api/assets/{b['asset_code']}/change-type",
+                    json={"asset_type_id": t["id"]}, headers=h)
+    assert r.status_code == 200, r.text
+    assert r.json()["issues"] == []
+
+    # 报废的不算缺口
+    sn_scrap = f"ISS-{rid}-S"
+    c = client.post("/api/assets", json={
+        "asset_class": "personal", "prefix": "PC", "serial_number": sn_scrap,
+    }, headers=h).json()
+    r = client.post(f"/api/assets/{c['asset_code']}/scrap", json={"reason": "坏了"}, headers=h)
+    assert r.status_code == 200, r.text
+    assert r.json()["issues"] == []
+    assert hits("any", sn_scrap) == 0

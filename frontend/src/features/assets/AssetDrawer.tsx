@@ -15,12 +15,14 @@ import {
   Table,
   Tabs,
   Tag,
+  Tooltip,
   message,
 } from 'antd'
 import dayjs, { type Dayjs } from 'dayjs'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '../../api/client'
 import type { Asset, AssetDetail } from './types'
+import { ISSUE_META } from './issues'
 import StatusBadge from './StatusBadge'
 import AssetTypeIcon from '../../components/AssetTypeIcon'
 import Icon from '../../components/Icon'
@@ -204,7 +206,6 @@ export default function AssetDrawer({
       supplier: a.supplier ?? '',
       remark: a.remark ?? '',
       scrap_candidate: a.scrap_candidate,
-      needs_review: a.needs_review,
     }
     // owner_name / department_name are free-text editable only for
     // infrastructure; personal assets manage them via assign / transfer.
@@ -415,11 +416,13 @@ export default function AssetDrawer({
                       报废候选
                     </span>
                   )}
-                  {a.needs_review && (
-                    <span style={{ fontSize: 11, color: '#A66200', background: '#FFF7E8', padding: '1px 6px', borderRadius: 3 }}>
-                      待核
-                    </span>
-                  )}
+                  {a.issues.map((i) => (
+                    <Tooltip key={i} title={ISSUE_META[i].hint}>
+                      <span style={{ fontSize: 11, color: '#A66200', background: '#FFF7E8', padding: '1px 6px', borderRadius: 3 }}>
+                        {ISSUE_META[i].label}
+                      </span>
+                    </Tooltip>
+                  ))}
                 </div>
                 <div style={{ fontSize: 18, fontWeight: 600 }}>{a.brand_model ?? a.asset_code}</div>
                 <div style={{ fontSize: 13, color: 'var(--text-2)', marginTop: 2 }}>
@@ -856,14 +859,9 @@ export default function AssetDrawer({
               <Form.Item name="remark" label="备注">
                 <Input.TextArea rows={2} />
               </Form.Item>
-              <div style={{ display: 'flex', gap: 24 }}>
-                <Form.Item name="scrap_candidate" label="报废候选" valuePropName="checked">
-                  <Switch />
-                </Form.Item>
-                <Form.Item name="needs_review" label="待核" valuePropName="checked">
-                  <Switch />
-                </Form.Item>
-              </div>
+              <Form.Item name="scrap_candidate" label="报废候选" valuePropName="checked">
+                <Switch />
+              </Form.Item>
             </Form>
           </Modal>
 

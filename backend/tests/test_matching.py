@@ -34,4 +34,4 @@ def test_resolve_pinyin_and_email_bridge_chinese():
 
 def test_ambiguous_never_guesses():
     idx = UserIndex([_U(1, "张伟", "zw1@x.com"), _U(2, "张伟", "zw2@x.com")])
-    assert idx.resolve("张伟") is None  # two people, must stay needs_review
+    assert idx.resolve("张伟") is None  # two people, must stay unlinked

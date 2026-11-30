@@ -172,7 +172,6 @@ class AssetCreate(BaseModel):
     supplier: str | None = None
     remark: str | None = None
     scrap_candidate: bool = False
-    needs_review: bool = False
 
 
 class AssetUpdate(BaseModel):
@@ -189,7 +188,6 @@ class AssetUpdate(BaseModel):
     supplier: str | None = None
     remark: str | None = None
     scrap_candidate: bool | None = None
-    needs_review: bool | None = None
 
 
 class AssetOut(BaseModel):
@@ -218,7 +216,8 @@ class AssetOut(BaseModel):
     supplier: str | None
     remark: str | None
     scrap_candidate: bool
-    needs_review: bool
+    # 信息缺口码(owner_unbound / type_missing),实时推导,补齐即消失
+    issues: list[str] = []
 
 
 class AssetListResponse(BaseModel):

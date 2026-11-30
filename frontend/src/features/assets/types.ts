@@ -1,3 +1,5 @@
+import type { AssetIssue } from './issues'
+
 export type AssetStatus = 'in_use' | 'idle' | 'maintenance' | 'scrapped'
 export type AssetClass = 'personal' | 'infrastructure'
 
@@ -25,7 +27,7 @@ export interface Asset {
   supplier: string | null
   remark: string | null
   scrap_candidate: boolean
-  needs_review: boolean
+  issues: AssetIssue[]
 }
 
 export interface ChangeLog {

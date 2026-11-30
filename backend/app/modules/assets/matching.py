@@ -5,8 +5,8 @@ gives us the authoritative directory. Exact `name ==` matching fails on
 the real data: trailing/full-width spaces, "张 伟", "张伟(研发)",
 "张伟 13800000000", or pinyin ("Zhang Wei" / "zhangwei") vs the Chinese
 Lark name. This builds an index once and resolves with ordered tiers,
-only auto-accepting a *unique* hit (ambiguous → stays needs_review for
-a human, never silently mis-assigned).
+only auto-accepting a *unique* hit (ambiguous → stays unlinked for a
+human, never silently mis-assigned).
 """
 
 import re

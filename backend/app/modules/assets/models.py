@@ -80,7 +80,6 @@ class Asset(Base):
     remark: Mapped[str | None] = mapped_column(Text)
 
     scrap_candidate: Mapped[bool] = mapped_column(Boolean, default=False)
-    needs_review: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
 
     qr_code_url: Mapped[str | None] = mapped_column(String(512))
     photo_urls: Mapped[list | None] = mapped_column(JSONB)
@@ -91,6 +90,13 @@ class Asset(Base):
     )
     created_by: Mapped[int | None] = mapped_column(BigInteger)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    @property
+    def issues(self) -> list[str]:
+        """信息缺口(实时推导,见 completeness.py);AssetOut 直接读这个属性。"""
+        from app.modules.assets.completeness import asset_issues
+
+        return asset_issues(self)
 
 
 class AssetAssignment(Base):

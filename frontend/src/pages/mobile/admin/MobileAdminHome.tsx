@@ -14,7 +14,7 @@ interface Overview {
     in_use_count: number
     idle_count: number
     maintenance_count: number
-    needs_review_count: number
+    incomplete_count: number
     scrap_candidate_count: number
   }
   low_stock_skus: { sku_code: string; name: string; available: number; safety: number }[]
@@ -653,8 +653,8 @@ export default function MobileAdminHome() {
             icon="verify"
             iconColor="#7E5EE5"
             iconBg="#F1ECFF"
-            label="需复核 / 待报废"
-            value={`${stats?.needs_review_count ?? '—'}/${stats?.scrap_candidate_count ?? '—'}`}
+            label="信息不全 / 待报废"
+            value={`${stats?.incomplete_count ?? '—'}/${stats?.scrap_candidate_count ?? '—'}`}
             onClick={() => navigate('/m/admin/assets')}
             last
           />

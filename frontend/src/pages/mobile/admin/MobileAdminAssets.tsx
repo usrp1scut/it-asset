@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { useQuery, keepPreviousData } from '@tanstack/react-query'
 import { api } from '../../../api/client'
 import type { Asset, AssetListResponse, AssetStatus } from '../../../features/assets/types'
+import { ISSUE_META } from '../../../features/assets/issues'
 import Icon from '../../../components/Icon'
 import AssetTypeIcon from '../../../components/AssetTypeIcon'
 
@@ -251,8 +252,9 @@ export default function MobileAdminAssets() {
                   {a.asset_code}
                 </span>
                 <StatusPill status={a.status} />
-                {a.needs_review && (
+                {a.issues.map((i) => (
                   <span
+                    key={i}
                     style={{
                       fontSize: 10,
                       color: '#A66200',
@@ -262,9 +264,9 @@ export default function MobileAdminAssets() {
                       flexShrink: 0,
                     }}
                   >
-                    待核
+                    {ISSUE_META[i].label}
                   </span>
-                )}
+                ))}
               </div>
               <div
                 style={{

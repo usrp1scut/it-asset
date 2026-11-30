@@ -233,17 +233,18 @@ def test_assign_backfills_owner_and_clears_review():
     pc = client.post(
         "/api/assets",
         json={"asset_class": "personal", "prefix": "PC",
-              "owner_name": "实习生(脏)", "needs_review": True},
+              "owner_name": "实习生(脏)"},
         headers=_h(admin),
     ).json()
     code = pc["asset_code"]
+    assert pc["issues"] == ["type_missing"]     # 旧式 class+prefix 建的,没挂类型
 
     a = client.post(
         f"/api/assets/{code}/assign", json={"user_id": emp["id"]}, headers=_h(admin)
     ).json()
     assert a["owner_user_id"] == emp["id"]
     assert a["owner_name"] == "李测试"          # backfilled from directory
-    assert a["needs_review"] is False           # explicit assign resolves review
+    assert "owner_unbound" not in a["issues"]   # bound to a directory user
 
     r = client.post(f"/api/assets/{code}/return", json={}, headers=_h(admin)).json()
     assert r["owner_user_id"] is None

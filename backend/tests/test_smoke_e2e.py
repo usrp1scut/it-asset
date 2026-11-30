@@ -60,7 +60,7 @@ def test_full_lifecycle_smoke():
     assigned = client.post(f"/api/assets/{code}/assign", json={"user_id": emp_id}, headers=h).json()
     assert assigned["status"] == "in_use"
     assert assigned["owner_user_id"] == emp_id
-    assert assigned["needs_review"] is False
+    assert "owner_unbound" not in assigned["issues"]
 
     # 3) inspection over in-use personal assets → confirm this asset → close
     task = client.post(

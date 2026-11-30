@@ -2,6 +2,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
+from app.modules.assets.completeness import issue_clause
 from app.modules.assets.models import (
     Asset,
     AssetAccessory,
@@ -28,8 +29,7 @@ def qr_payload(asset_code: str) -> str:
 
 def _apply_owner(db: Session, asset: Asset, user_id: int) -> None:
     """Bind owner to a real user: backfill display name + department from the
-    directory and clear needs_review (an explicit assignment is the human
-    reconciliation the Phase-0 review queue was waiting for)."""
+    directory."""
     user = db.get(User, user_id)
     if user is None:
         raise IllegalTransition("目标员工不存在")
@@ -40,7 +40,6 @@ def _apply_owner(db: Session, asset: Asset, user_id: int) -> None:
         dept = db.get(Department, user.department_id)
         if dept is not None:
             asset.department_name = dept.name
-    asset.needs_review = False
 
 
 def _clear_owner(asset: Asset) -> None:
@@ -211,7 +210,7 @@ def list_assets(
     q: str | None = None,
     fields: list[str] | None = None,
     regex: bool = False,
-    needs_review: bool | None = None,
+    issue: str | None = None,
     scrap_candidate: bool | None = None,
     page: int = 1,
     size: int = 20,
@@ -225,8 +224,9 @@ def list_assets(
         stmt = stmt.where(Asset.asset_type_id == type_id)
     if department_id:
         stmt = stmt.where(Asset.department_id == department_id)
-    if needs_review is not None:
-        stmt = stmt.where(Asset.needs_review.is_(needs_review))
+    if issue:
+        # "any" = 任一信息缺口;否则是具体缺口码(owner_unbound / type_missing)
+        stmt = stmt.where(issue_clause(None if issue == "any" else issue))
     if scrap_candidate is not None:
         stmt = stmt.where(Asset.scrap_candidate.is_(scrap_candidate))
     if q:
@@ -478,7 +478,7 @@ def reconcile_asset_owners(db: Session) -> dict[str, int]:
 
       * unlinked assets carrying only a free-text owner_name → fuzzy-match it
         (Chinese / English / pinyin / email, unique hits only) and bind the
-        directory user; a confidently bound owner also clears needs_review;
+        directory user;
       * assets with a linked owner → refresh the owner_name / department
         display snapshot (tracks directory renames, newly added aliases).
 
@@ -499,7 +499,6 @@ def reconcile_asset_owners(db: Session) -> dict[str, int]:
             if uid is None:
                 continue  # no match, or ambiguous → leave it for a human
             asset.owner_user_id = uid
-            asset.needs_review = False
             newly_linked = True
         user = db.get(User, asset.owner_user_id)
         if user is None:

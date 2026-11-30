@@ -145,7 +145,7 @@ it-asset/
 
 > 截至 2026-06-19。计划见 [`DEVELOPMENT_PLAN.md` §5](design_handoff_it_asset/DEVELOPMENT_PLAN.md);Phase 2/3 设计补充见同目录 `PHASE2_DESIGN.md` / `PHASE3_PREVIEW.md` / `MOBILE_ADMIN.md`。
 
-**Phase 0 数据迁移** ✅ — 云文档/Excel 导入(容脏入库,脏数据进 `needs_review`)、`legacy_code`、报废候选标记、按类型前缀的编号 sequence。
+**Phase 0 数据迁移** ✅ — 云文档/Excel 导入(容脏入库,认不出的值导入时逐条提示;信息缺口按数据实时推导,见 `assets/completeness.py`)、`legacy_code`、报废候选标记、按类型前缀的编号 sequence。
 
 **Phase 1 MVP** ✅ — 用户/部门 + Lark 通讯录同步 + 免登(JSSDK)+ 密码登录 + 6 角色;资产台账(CRUD/筛选/详情抽屉/分配·归还·转移·报修·报废/状态机/审计/QR/资产类型含分类图标);库存(SKU/入库/领用/流水/预警);审批流;员工端 H5 `/m`、工作台、盘点、审计日志。
 

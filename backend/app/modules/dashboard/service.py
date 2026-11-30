@@ -4,6 +4,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.modules.approvals.models import ApprovalRequest, ApprovalStatus
+from app.modules.assets.completeness import issue_clause
 from app.modules.assets.models import Asset, AssetChangeLog, AssetStatus
 from app.modules.inventory.service import low_stock_skus
 from app.modules.users.models import Department
@@ -33,8 +34,8 @@ def overview(db: Session) -> dict:
         )
     ) or 0
 
-    needs_review = db.scalar(
-        select(func.count()).select_from(Asset).where(_alive(), Asset.needs_review.is_(True))
+    incomplete = db.scalar(
+        select(func.count()).select_from(Asset).where(_alive(), issue_clause())
     ) or 0
     scrap_candidate = db.scalar(
         select(func.count()).select_from(Asset).where(_alive(), Asset.scrap_candidate.is_(True))
@@ -133,7 +134,7 @@ def overview(db: Session) -> dict:
             "idle_count": counts["idle"],
             "maintenance_count": counts["maintenance"],
             "scrapped_count": counts["scrapped"],
-            "needs_review_count": int(needs_review),
+            "incomplete_count": int(incomplete),
             "scrap_candidate_count": int(scrap_candidate),
         },
         "status_distribution": [

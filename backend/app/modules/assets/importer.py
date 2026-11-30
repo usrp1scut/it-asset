@@ -6,6 +6,7 @@ from openpyxl import Workbook, load_workbook
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.modules.assets.completeness import issue_clause
 from app.modules.assets.matching import build_dept_index, build_user_index, name_key
 from app.modules.assets.migration import (
     CLASS_LABELS,
@@ -17,7 +18,7 @@ from app.modules.assets.migration import (
     clean_row,
     code_prefix,
 )
-from app.modules.assets.models import Asset, AssetType
+from app.modules.assets.models import Asset, AssetClass, AssetType
 from app.modules.assets.service import generate_asset_code
 
 _MUTABLE = (
@@ -145,35 +146,40 @@ def _apply_type(cleaned: CleanedRow, types: _TypeIndex) -> None:
         cleaned.prefix = t.code_prefix
         cleaned.type_unknown = False
         if cleaned.class_explicit is not None and cleaned.class_explicit != t.asset_class:
-            cleaned.flag("类别与资产类型不一致,已按类型设置")
+            cleaned.warn("类别与资产类型不一致,已按类型设置")
         data["asset_class"] = t.asset_class  # 类型是类别的唯一真相源
         cleaned.provided.add("asset_class")
 
 
 def import_rows(db: Session, rows: list[dict], operator_id: int | None) -> dict:
-    created = updated = needs_review = 0
+    """导入/更新资产。容脏不卡门:认不出的值照样入库,逐条记进 warnings 返回给
+    操作人当场核对;资产上不再打标记,缺口由 completeness 按数据实时推导。"""
+    created = updated = 0
     users = build_user_index(db)
     depts = build_dept_index(db)
     types = _TypeIndex(db)
+    touched: list[Asset] = []
+    warnings: list[dict] = []
 
     for row in rows:
         cleaned = clean_row(row)
         _apply_type(cleaned, types)
         data = cleaned.data
 
-        # fuzzy owner/department resolve; unresolved -> needs_review.
+        # fuzzy owner/department resolve; unresolved → text kept (warned below).
+        unmatched: list[str] = []
         if data["owner_name"]:
             uid = users.resolve(data["owner_name"])
             if uid is not None:
                 data["owner_user_id"] = uid
             else:
-                cleaned.flag("使用人待匹配飞书账号")
+                unmatched.append(f"使用人「{data['owner_name']}」没匹配上飞书账号")
         if data["department_name"]:
             did = depts.get(name_key(data["department_name"]))
             if did is not None:
                 data["department_id"] = did
             else:
-                cleaned.flag("部门待匹配")
+                unmatched.append(f"部门「{data['department_name']}」没匹配上")
 
         code = data.pop("asset_code", None)
 
@@ -185,10 +191,18 @@ def import_rows(db: Session, rows: list[dict], operator_id: int | None) -> dict:
         if existing is None and code:
             existing = db.scalar(select(Asset).where(Asset.asset_code == code))
 
-        # 新建时类型认不出要待核;更新已有资产且没给类型,则保留原类型不打标。
+        # 基础设施的责任人/部门本来就是自由文本,对不上通讯录不用提示。
+        cls = (data["asset_class"] if existing is None or "asset_class" in cleaned.provided
+               else existing.asset_class)
+        if cls != AssetClass.infrastructure:
+            for msg in unmatched:
+                cleaned.warn(msg)
+
+        # 新建时类型认不出要提示;更新已有资产且没给类型,则保留原类型不提示。
         if cleaned.type_unknown and (existing is None or cleaned.type_text):
-            cleaned.flag("类型无法识别")
-        data["needs_review"] = cleaned.needs_review
+            cleaned.warn(
+                f"类型「{cleaned.type_text}」认不出" if cleaned.type_text else "没给类型"
+            )
 
         if existing is not None:
             for k in (*_MUTABLE, "asset_type_id"):
@@ -198,23 +212,28 @@ def import_rows(db: Session, rows: list[dict], operator_id: int | None) -> dict:
                 existing.owner_user_id = data["owner_user_id"]
             if data.get("department_id"):
                 existing.department_id = data["department_id"]
-            existing.needs_review = data["needs_review"]
+            asset = existing
             updated += 1
         else:
-            asset = Asset(**{k: v for k, v in data.items() if k != "needs_review"})
-            asset.needs_review = data["needs_review"]
+            asset = Asset(**data)
             asset.asset_code = code or generate_asset_code(db, cleaned.prefix)
             asset.created_by = operator_id
             db.add(asset)
             db.flush()
             created += 1
 
-        if data["needs_review"]:
-            needs_review += 1
+        touched.append(asset)
+        if cleaned.warnings:
+            warnings.append({
+                "asset_code": asset.asset_code,
+                "brand_model": asset.brand_model,
+                "messages": cleaned.warnings,
+            })
 
+    incomplete = sum(1 for a in touched if a.issues)
     db.commit()
-    return {"created": created, "updated": updated, "needs_review": needs_review,
-            "total": len(rows)}
+    return {"created": created, "updated": updated, "incomplete": incomplete,
+            "warnings": warnings, "total": len(rows)}
 
 
 # 表头与导入识别的列名一致,导出的表可以直接改完再导回来。
@@ -232,7 +251,6 @@ _EXPORT_COLS = [
     ("采购日期", "purchase_date"),
     ("原值", "purchase_price"),
     ("报废候选", "scrap_candidate"),
-    ("待核", "needs_review"),
     ("备注", "remark"),
 ]
 
@@ -267,17 +285,22 @@ def export_workbook(db: Session) -> bytes:
     return buf.getvalue()
 
 
-def rematch_dirty(db: Session) -> dict:
-    """Re-resolve owner/department on needs_review assets and recompute the flag.
+def rematch_unlinked(db: Session) -> dict:
+    """Re-resolve free-text owner/department against the directory.
 
-    Run after a contact sync widens the user/department set. Conservative:
-    needs_review stays true while any gap remains (unresolved owner/dept, or
-    an unrecognised type → OTH prefix).
+    Run after a contact sync widens the user/department set. Only fills in
+    links that are still missing (unique fuzzy hits only); never overwrites.
     """
-    scanned = owner_matched = dept_matched = still_review = 0
+    scanned = owner_matched = dept_matched = 0
     users = build_user_index(db)
     depts = build_dept_index(db)
-    rows = db.scalars(select(Asset).where(Asset.needs_review.is_(True))).all()
+    rows = db.scalars(
+        select(Asset).where(
+            Asset.deleted_at.is_(None),
+            ((Asset.owner_user_id.is_(None) & Asset.owner_name.is_not(None))
+             | (Asset.department_id.is_(None) & Asset.department_name.is_not(None))),
+        )
+    ).all()
     for a in rows:
         scanned += 1
         if a.owner_user_id is None and a.owner_name:
@@ -290,27 +313,19 @@ def rematch_dirty(db: Session) -> dict:
             if did is not None:
                 a.department_id = did
                 dept_matched += 1
-
-        gap = (
-            (a.owner_name and a.owner_user_id is None)
-            or (a.department_name and a.department_id is None)
-            or a.asset_code.startswith("OTH-")
-        )
-        a.needs_review = bool(gap)
-        if a.needs_review:
-            still_review += 1
     db.commit()
     return {
         "scanned": scanned,
         "owner_matched": owner_matched,
         "dept_matched": dept_matched,
-        "still_review": still_review,
     }
 
 
 def stats(db: Session) -> dict:
     total = db.scalar(select(func.count()).select_from(Asset)) or 0
-    review = db.scalar(
-        select(func.count()).select_from(Asset).where(Asset.needs_review.is_(True))
+    incomplete = db.scalar(
+        select(func.count()).select_from(Asset).where(
+            Asset.deleted_at.is_(None), issue_clause()
+        )
     ) or 0
-    return {"total": total, "needs_review": review}
+    return {"total": total, "incomplete": incomplete}

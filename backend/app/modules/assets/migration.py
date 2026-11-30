@@ -1,7 +1,7 @@
 """Phase 0 存量迁移 — 列映射与清洗(PRD §13.2)。
 
-纯函数,便于单测。原则:容脏——绝大多数字段可空,无法确定的打 needs_review,
-不卡门(PRD §3.2)。
+纯函数,便于单测。原则:容脏——绝大多数字段可空,无法确定的照样入库并记进
+warnings 当场提示,不卡门(PRD §3.2)。
 """
 
 from dataclasses import dataclass, field
@@ -68,8 +68,8 @@ _SCRAP_HINTS = ("建议报废", "无法点亮", "损坏", "已超10年", "报废
 class CleanedRow:
     prefix: str
     data: dict
-    needs_review: bool = False
-    review_reasons: list[str] = field(default_factory=list)
+    # 认不出/对不上的值,导入结果里逐条回给操作人;不落库。
+    warnings: list[str] = field(default_factory=list)
     # 表格里实际给了值的字段;更新已有资产时只覆盖这些,
     # 避免空单元格把库里的状态/类别重置成默认值。
     provided: set[str] = field(default_factory=set)
@@ -77,9 +77,8 @@ class CleanedRow:
     type_unknown: bool = False
     class_explicit: AssetClass | None = None
 
-    def flag(self, reason: str) -> None:
-        self.needs_review = True
-        self.review_reasons.append(reason)
+    def warn(self, msg: str) -> None:
+        self.warnings.append(msg)
 
 
 def _s(v) -> str | None:
@@ -107,7 +106,7 @@ def clean_type(raw) -> tuple[AssetClass, str, bool]:
         for key, (cls, prefix) in _TYPE_MAP.items():
             if key in s:
                 return cls, prefix, False
-    # 未知类型:默认个人发放,前缀 OTH,待核
+    # 未知类型:默认个人发放,前缀 OTH(导入时提示)
     return AssetClass.personal, "OTH", True
 
 
@@ -221,7 +220,7 @@ HEADER_ALIASES = {
     "原值": "purchase_price",
     "备注": "remark",
     "报废候选": "scrap_flag",
-    # 「待核」列忽略:导入时按匹配结果重新计算
+    # 旧版导出的「待核」列忽略:信息缺口现在按数据实时推导
 }
 
 
@@ -275,7 +274,6 @@ def clean_row(row: dict) -> CleanedRow:
         # 只做加法:备注没写报废字样不代表要撤销已有的报废候选标记。
         cleaned.provided.discard("scrap_candidate")
     if status_unknown and _s(row.get("status")):
-        cleaned.flag("状态无法识别")
-    # type_unknown 的待核标记、owner/department 匹配都需要查库,
-    # 由导入服务最终决定 needs_review。
+        cleaned.warn(f"状态「{_s(row.get('status'))}」认不出,按闲置入库")
+    # 类型认不出、owner/department 匹配都需要查库,由导入服务补充提示。
     return cleaned

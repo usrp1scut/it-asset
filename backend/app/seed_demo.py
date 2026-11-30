@@ -172,8 +172,8 @@ def seed() -> dict:
            "RJDEMO0001", location="3F 弱电间", status=AssetStatus.in_use)
 
         mk("PC", AssetClass.personal, "戴尔灵越", "i5-8g-256g", "无",
-           owner_name="实习生", needs_review=True,
-           remark="使用人待匹配")
+           owner_name="实习生", status=AssetStatus.in_use,
+           remark="使用人待匹配")  # → 信息不全:使用人未绑定
 
         # ── a pending approval from 张伟 ──────────────────────────────
         appr.create_request(

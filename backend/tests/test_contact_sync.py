@@ -80,7 +80,7 @@ def test_reconcile_refreshes_and_auto_links():
         # dirty asset carrying only the Chinese alias as free text → auto-bound
         dirty = create_asset(
             db,
-            {"asset_class": "personal", "owner_name": alias, "needs_review": True},
+            {"asset_class": "personal", "owner_name": alias},
             "PC",
             None,
         )
@@ -93,7 +93,6 @@ def test_reconcile_refreshes_and_auto_links():
         assert linked.owner_name == f"Jacob（{alias}）"     # snapshot refreshed
         assert dirty.owner_user_id == user.id             # fuzzy-matched on alias
         assert dirty.owner_name == f"Jacob（{alias}）"
-        assert dirty.needs_review is False
         assert res["linked"] >= 1 and res["refreshed"] >= 1
     finally:
         db.close()
