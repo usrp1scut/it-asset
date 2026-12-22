@@ -11,13 +11,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # The compose backend reads env_file: .env (gitignored); the example
-      # ships APP_DEBUG=true + db/redis/minio hosts, which is exactly what the
+      # ships APP_DEBUG=true + db/redis hosts, which is exactly what the
       # tests need. Run ruff + pytest inside compose so the runtime matches
-      # local (host=db/redis/minio resolve on the compose network).
+      # local (host=db/redis resolve on the compose network). MinIO is not
+      # started: its image can no longer be pulled, and the tests use an
+      # in-memory store instead (backend/tests/conftest.py).
       - name: Prepare .env
         run: cp .env.example .env
       - name: Start data services
-        run: docker compose up -d --wait db redis minio
+        run: docker compose up -d --wait db redis
       - name: Migrate (fresh schema)
         run: docker compose run --rm backend alembic upgrade head
       - name: Ruff
@@ -26,7 +28,7 @@ jobs:
         run: docker compose run --rm backend pytest -q
       - name: Compose logs on failure
         if: failure()
-        run: docker compose logs --tail 100 db redis minio
+        run: docker compose logs --tail 100 db redis
 
   frontend:
     runs-on: ubuntu-latest

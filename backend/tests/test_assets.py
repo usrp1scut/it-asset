@@ -332,7 +332,7 @@ def test_update_ignores_owner_name_on_personal_asset():
     assert r2.json()["department_name"] == "IT 部"
 
 
-def test_attachment_upload_list_fetch_delete():
+def test_attachment_upload_list_fetch_delete(object_store):
     import base64
 
     admin = _login()
@@ -352,6 +352,8 @@ def test_attachment_upload_list_fetch_delete():
     items = up.json()
     assert len(items) == 1 and items[0]["name"] == "photo.png"
     key = items[0]["key"]
+    (stored,) = object_store.buckets.values()
+    assert stored == {key: png}
 
     lst = client.get(f"/api/assets/{code}/attachments", headers=_h(admin))
     assert lst.status_code == 200 and len(lst.json()) == 1
@@ -376,6 +378,7 @@ def test_attachment_upload_list_fetch_delete():
     )
     assert d.status_code == 200
     assert client.get(f"/api/assets/{code}/attachments", headers=_h(admin)).json() == []
+    assert stored == {}  # 文件本身也删掉了,不只是列表里去掉
 
 
 def test_labels_pdf_generation():
