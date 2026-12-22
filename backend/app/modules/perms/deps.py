@@ -11,13 +11,15 @@ from app.modules.perms import service
 from app.modules.users.models import Role, User
 
 
+def has_perm(db: Session, user: User, module: str, action: str = "view") -> bool:
+    return user.role == Role.sys_admin or service.allowed(db, user.role, module, action)
+
+
 def require_perm(module: str, action: str = "view"):
     def _checker(
         user: User = Depends(get_current_user), db: Session = Depends(get_db)
     ) -> User:
-        if user.role == Role.sys_admin:
-            return user
-        if not service.allowed(db, user.role, module, action):
+        if not has_perm(db, user, module, action):
             raise HTTPException(status.HTTP_403_FORBIDDEN, "无该功能权限")
         return user
 

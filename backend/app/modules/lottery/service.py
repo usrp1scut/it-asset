@@ -235,9 +235,11 @@ def confirm_stock_out(
     delivered. Drawing never touches stock — only this does.
 
     Deducts across locations (most-stocked first) through the locked ledger, so
-    it can't oversell or go negative. Returns (draw, units_deducted).
+    it can't oversell or go negative. The draw row is locked first, so two
+    clicks at once can't both see a winner as undelivered. Returns
+    (draw, units_deducted).
     """
-    draw = db.get(LotteryDraw, draw_id)
+    draw = db.get(LotteryDraw, draw_id, with_for_update=True, populate_existing=True)
     if draw is None:
         raise _DrawMissing
     if draw.prize_sku_id is None:

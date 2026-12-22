@@ -71,7 +71,7 @@ export default function MobileApp() {
       (
         await api.post('/m/requests', {
           request_type: 'consumable',
-          items: Object.entries(items).map(([sku_id, qty]) => ({
+          items: chosen.map(([sku_id, qty]) => ({
             sku_id: Number(sku_id),
             qty,
           })),

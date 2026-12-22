@@ -107,7 +107,9 @@ def dispose(
     req.disposal_remark = remark
     req.status = ScrapRequestStatus.disposed
     db.commit()
-    # service.scrap flips asset.status=scrapped, clears owner, writes change-log + audit
-    service.scrap(db, asset, operator_id, f"报废处置 · {method.value} · {remark or ''}")
+    # service.scrap flips asset.status=scrapped, clears owner, writes change-log + audit.
+    # 历史上有绕过申请直接报废的资产,那种只补处置记录,不重复报废。
+    if asset.status != AssetStatus.scrapped:
+        service.scrap(db, asset, operator_id, f"报废处置 · {method.value} · {remark or ''}")
     db.refresh(req)
     return req

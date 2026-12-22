@@ -294,11 +294,11 @@ export default function Approvals() {
               <div style={{ flexShrink: 0 }}>
                 {canDecide(r) ? (
                   <div style={{ display: 'flex', gap: 8 }}>
-                    <Button size="small" onClick={() => act.mutate({ id: r.id, op: 'reject' })}>驳回</Button>
-                    <Button size="small" type="primary" onClick={() => act.mutate({ id: r.id, op: 'approve' })}>通过</Button>
+                    <Button size="small" disabled={act.isPending} onClick={() => act.mutate({ id: r.id, op: 'reject' })}>驳回</Button>
+                    <Button size="small" type="primary" disabled={act.isPending} onClick={() => act.mutate({ id: r.id, op: 'approve' })}>通过</Button>
                   </div>
                 ) : r.status === 'approved' ? (
-                  <Button size="small" type="primary" onClick={() => act.mutate({ id: r.id, op: 'fulfill' })}>发放</Button>
+                  <Button size="small" type="primary" disabled={act.isPending} onClick={() => act.mutate({ id: r.id, op: 'fulfill' })}>发放</Button>
                 ) : (
                   <Button size="small" type="link" onClick={() => setOpenId(r.id)}>详情</Button>
                 )}
@@ -383,13 +383,13 @@ export default function Approvals() {
                 <div style={{ marginTop: 20 }}>
                   <Input.TextArea rows={2} placeholder="审批意见(可选)" value={note} onChange={(e) => setNote(e.target.value)} style={{ marginBottom: 10 }} />
                   <div style={{ display: 'flex', gap: 10 }}>
-                    <Button danger onClick={() => act.mutate({ id: detail.id, op: 'reject', note })}>驳回</Button>
-                    <Button type="primary" onClick={() => act.mutate({ id: detail.id, op: 'approve', note })}>通过</Button>
+                    <Button danger disabled={act.isPending} onClick={() => act.mutate({ id: detail.id, op: 'reject', note })}>驳回</Button>
+                    <Button type="primary" disabled={act.isPending} onClick={() => act.mutate({ id: detail.id, op: 'approve', note })}>通过</Button>
                   </div>
                 </div>
               )}
               {detail.status === 'approved' && (
-                <Button type="primary" style={{ marginTop: 20 }} onClick={() => act.mutate({ id: detail.id, op: 'fulfill' })}>确认发放</Button>
+                <Button type="primary" style={{ marginTop: 20 }} loading={act.isPending} onClick={() => act.mutate({ id: detail.id, op: 'fulfill' })}>确认发放</Button>
               )}
             </div>
 

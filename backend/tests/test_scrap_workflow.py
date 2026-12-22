@@ -119,3 +119,36 @@ def test_list_filters_and_employee_cannot_view():
         "/api/scrap-requests", params={"status_": "pending"}, headers=a_h,
     ).json()
     assert any(r["asset_code"] == code for r in lst)
+
+
+def test_no_single_person_scrap_endpoint():
+    """报废只能走双人复核,没有一个人就能报废的接口。"""
+    h, _ = _login("it_admin")
+    code = _create_asset(h)["asset_code"]
+    r = client.post(f"/api/assets/{code}/scrap", json={"reason": "x"}, headers=h)
+    assert r.status_code in (404, 405)
+    assert client.get(f"/api/assets/{code}", headers=h).json()["asset"]["status"] == "idle"
+
+
+def test_dispose_already_scrapped_asset_only_records_disposal():
+    """历史上被直接报废的资产,手上那张已批准的申请要能正常处置收尾。"""
+    from app.db import SessionLocal
+    from app.modules.assets import service
+    from app.modules.assets.models import Asset
+
+    a_h, a_user = _login("it_admin")
+    b_h, _ = _login("it_admin")
+    asset = _create_asset(a_h)
+    rid = client.post(
+        f"/api/assets/{asset['asset_code']}/scrap-request", json={"reason": "旧"}, headers=a_h,
+    ).json()["id"]
+    client.post(f"/api/scrap-requests/{rid}/approve", json={}, headers=b_h)
+    db = SessionLocal()
+    try:
+        service.scrap(db, db.get(Asset, asset["id"]), a_user["id"], "以前的直接报废")
+    finally:
+        db.close()
+    r = client.post(
+        f"/api/scrap-requests/{rid}/dispose", json={"disposition_method": "recycle"}, headers=b_h,
+    )
+    assert r.status_code == 200 and r.json()["status"] == "disposed"

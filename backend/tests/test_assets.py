@@ -3,6 +3,8 @@ import uuid
 from app.main import app
 from fastapi.testclient import TestClient
 
+from tests.helpers import scrap_asset
+
 client = TestClient(app)
 
 
@@ -494,7 +496,7 @@ def test_state_machine_and_infrastructure_rule():
     )
     assert a.status_code == 200 and a.json()["status"] == "in_use"
 
-    client.post(f"/api/assets/{pc['asset_code']}/scrap", json={}, headers=_h(admin))
+    scrap_asset(client, _h(admin), pc["asset_code"])
     again = client.post(
         f"/api/assets/{pc['asset_code']}/assign",
         json={"user_id": emp["id"]}, headers=_h(admin),

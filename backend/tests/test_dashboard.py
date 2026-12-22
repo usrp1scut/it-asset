@@ -149,14 +149,12 @@ def test_inspection_scopes_and_mismatches():
     assert miss.status_code == 400
 
     # mismatch flow
-    emp = client.post(
-        "/api/auth/dev-login", json={"email": f"m-{uuid.uuid4().hex[:6]}@c.com"}
-    ).json()
-    client.post(
+    r = client.post(
         f"/api/inspections/{t2['id']}/items/{net['asset_code']}/confirm",
         json={"status": "mismatch", "remark": "序列号对不上"},
-        headers={"Authorization": f"Bearer {emp['token']}"},
+        headers=h,
     )
+    assert r.status_code == 200, r.text
     mm = client.get(f"/api/inspections/{t2['id']}/mismatches", headers=h)
     assert mm.status_code == 200
     assert any(i["asset_code"] == net["asset_code"] and i["remark"] for i in mm.json())

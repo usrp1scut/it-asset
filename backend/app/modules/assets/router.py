@@ -534,16 +534,7 @@ def repair(
     return _to_out(db, asset)
 
 
-@router.post("/{code}/scrap", response_model=AssetOut)
-def scrap(code: str, body: ReasonIn, db: Session = Depends(get_db), user: User = Depends(it_admin)):
-    asset = _load(db, code)
-    try:
-        asset = service.scrap(db, asset, user.id, body.reason)
-    except IllegalTransition as e:
-        raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
-    write_audit(db, actor_user_id=user.id, action="asset.scrap",
-                resource_type="asset", resource_id=code)
-    return _to_out(db, asset)
+# 没有直接报废的接口:报废只走 scrap_router 的申请 → 复核 → 处置。
 
 
 @router.post("/{code}/accessories", response_model=AssetDetailOut)

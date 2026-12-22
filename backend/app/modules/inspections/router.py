@@ -16,7 +16,7 @@ from app.modules.inspections.models import (
     InspectionStatus,
     InspectionTask,
 )
-from app.modules.perms.deps import require_perm
+from app.modules.perms.deps import has_perm, require_perm
 from app.modules.users.models import User
 
 router = APIRouter(prefix="/api/inspections", tags=["inspections"])
@@ -187,7 +187,8 @@ def confirm_item(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """Employee confirms an asset they hold (or flags a mismatch)."""
+    """Confirm an item (or flag a mismatch) while the task is open: inspection
+    managers for any asset, an employee only for one they hold."""
     asset = db.scalar(select(Asset).where(Asset.asset_code == asset_code))
     if asset is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "asset not found")
@@ -198,6 +199,11 @@ def confirm_item(
     )
     if item is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "inspection item not found")
+    if asset.owner_user_id != user.id and not has_perm(db, user, "inspections", "manage"):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "只能确认自己名下的资产")
+    task = db.get(InspectionTask, task_id)
+    if task.status != InspectionStatus.open:
+        raise HTTPException(status.HTTP_409_CONFLICT, "盘点任务已关闭,不能再修改结果")
     item.confirm_status = body.status
     item.confirmed_by = user.id
     item.confirmed_at = datetime.now(UTC)

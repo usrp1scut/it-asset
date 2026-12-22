@@ -171,7 +171,7 @@ def receive(
     return order
 
 
-def issue(
+def stage_issue(
     db: Session,
     *,
     sku_id: int,
@@ -180,9 +180,12 @@ def issue(
     location_id: int | None,
     operator_id: int | None,
     remark: str | None = None,
-    notify_receipt: bool = False,
-) -> InventoryOrder:
-    """Issue stock to an employee. Raises InsufficientStock if oversold."""
+) -> tuple[InventoryOrder, EmployeeItemIssue]:
+    """Issue stock to an employee WITHOUT committing.
+
+    Caller owns the transaction boundary, so several items can be issued
+    all-or-nothing. Raises InsufficientStock if oversold.
+    """
     if quantity <= 0:
         raise ValueError("发放数量必须为正")
     sku = db.get(Sku, sku_id)
@@ -218,6 +221,31 @@ def issue(
         need_return=sku.need_return,
     )
     db.add(issue_rec)
+    db.flush()
+    return order, issue_rec
+
+
+def issue(
+    db: Session,
+    *,
+    sku_id: int,
+    quantity: int,
+    user_id: int,
+    location_id: int | None,
+    operator_id: int | None,
+    remark: str | None = None,
+    notify_receipt: bool = False,
+) -> InventoryOrder:
+    """Issue one SKU to an employee and commit. Raises InsufficientStock if oversold."""
+    order, issue_rec = stage_issue(
+        db,
+        sku_id=sku_id,
+        quantity=quantity,
+        user_id=user_id,
+        location_id=location_id,
+        operator_id=operator_id,
+        remark=remark,
+    )
     db.commit()
     db.refresh(order)
     if notify_receipt:

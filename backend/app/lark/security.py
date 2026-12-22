@@ -6,8 +6,9 @@ Implements the v2 Event Subscription contract:
   * verify X-Lark-Signature = sha256(timestamp + nonce + encrypt_key + body).
   * the decoded payload carries `token`; it must equal the verification token.
 
-When neither token nor encrypt key is configured we are in local-dev mode and
-checks are skipped (config docstring warns this is not for production).
+When neither token nor encrypt key is configured nothing can be verified: checks
+are skipped in debug mode (local dev), and every request is refused otherwise.
+The long-connection client (ws_client) doesn't come through here.
 """
 
 import base64
@@ -45,6 +46,8 @@ def verify_signature(
 def process_webhook(headers: dict, raw_body: bytes) -> dict:
     """Return the verified, decoded webhook payload (raises on auth failure)."""
     settings = get_settings()
+    if not (settings.lark_verification_token or settings.lark_encrypt_key or settings.app_debug):
+        raise WebhookAuthError("webhook 未配置 LARK_VERIFICATION_TOKEN,拒绝请求")
     body = json.loads(raw_body or b"{}")
 
     if settings.lark_encrypt_key:

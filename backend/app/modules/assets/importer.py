@@ -18,7 +18,7 @@ from app.modules.assets.migration import (
     clean_row,
     code_prefix,
 )
-from app.modules.assets.models import Asset, AssetClass, AssetType
+from app.modules.assets.models import Asset, AssetClass, AssetStatus, AssetType
 from app.modules.assets.service import generate_asset_code
 
 _MUTABLE = (
@@ -151,6 +151,38 @@ def _apply_type(cleaned: CleanedRow, types: _TypeIndex) -> None:
         cleaned.provided.add("asset_class")
 
 
+def _match_live(db: Session, serial: str | None, code: str | None) -> list[Asset]:
+    """这一行可能对应的在册资产(已删除的不算),最像的排前面:序列号优先于编号。"""
+    hits: list[Asset] = []
+    if serial:
+        hits = list(db.scalars(
+            select(Asset)
+            .where(Asset.serial_number == serial, Asset.deleted_at.is_(None))
+            .order_by(Asset.id)
+        ))
+        hits.sort(key=lambda a: a.asset_code != code)  # 同序列号的几台里,编号也对得上的优先
+    if code:
+        by_code = db.scalar(
+            select(Asset).where(Asset.asset_code == code, Asset.deleted_at.is_(None))
+        )
+        if by_code is not None and by_code not in hits:
+            hits.append(by_code)
+    return hits
+
+
+def _usable_code(db: Session, code: str | None, cleaned: CleanedRow) -> str:
+    """新建资产用的编号:表里给的能用就用,已被占用(含已删除资产)则另发一个并提示。"""
+    if not code:
+        return generate_asset_code(db, cleaned.prefix)
+    holder = db.scalar(select(Asset).where(Asset.asset_code == code))
+    if holder is None:
+        return code
+    new_code = generate_asset_code(db, cleaned.prefix)
+    why = "属于已删除的资产" if holder.deleted_at is not None else "和本表前面的行重复"
+    cleaned.warn(f"资产编号「{code}」{why},已改用新编号 {new_code}")
+    return new_code
+
+
 def import_rows(db: Session, rows: list[dict], operator_id: int | None) -> dict:
     """导入/更新资产。容脏不卡门:认不出的值照样入库,逐条记进 warnings 返回给
     操作人当场核对;资产上不再打标记,缺口由 completeness 按数据实时推导。"""
@@ -160,6 +192,9 @@ def import_rows(db: Session, rows: list[dict], operator_id: int | None) -> dict:
     types = _TypeIndex(db)
     touched: list[Asset] = []
     warnings: list[dict] = []
+    # 本次导入已经写过的资产 → 写它的那一行。一台资产只认一行,后面撞上的行
+    # 另建一条,绝不覆盖前面的。
+    written: dict[int, dict] = {}
 
     for row in rows:
         cleaned = clean_row(row)
@@ -183,13 +218,19 @@ def import_rows(db: Session, rows: list[dict], operator_id: int | None) -> dict:
 
         code = data.pop("asset_code", None)
 
-        existing: Asset | None = None
-        if data.get("serial_number"):
-            existing = db.scalar(
-                select(Asset).where(Asset.serial_number == data["serial_number"])
-            )
-        if existing is None and code:
-            existing = db.scalar(select(Asset).where(Asset.asset_code == code))
+        serial = data.get("serial_number")
+        hits = _match_live(db, serial, code)
+        existing = next((a for a in hits if a.id not in written), None)
+        if existing is None and hits:
+            if any(written[a.id] == row for a in hits):
+                warnings.append({
+                    "asset_code": hits[0].asset_code,
+                    "brand_model": hits[0].brand_model,
+                    "messages": ["这一行和前面的行完全相同,已跳过"],
+                })
+                continue
+            if serial and any(a.serial_number == serial for a in hits):
+                cleaned.warn(f"序列号「{serial}」和本表前面的行重复,已单独建档")
 
         # 基础设施的责任人/部门本来就是自由文本,对不上通讯录不用提示。
         cls = (data["asset_class"] if existing is None or "asset_class" in cleaned.provided
@@ -205,6 +246,13 @@ def import_rows(db: Session, rows: list[dict], operator_id: int | None) -> dict:
             )
 
         if existing is not None:
+            if (
+                "status" in cleaned.provided
+                and data["status"] == AssetStatus.scrapped
+                and existing.status != AssetStatus.scrapped
+            ):
+                cleaned.provided.discard("status")
+                cleaned.warn("在册资产不能靠导入报废,状态未改;请走报废申请(双人复核)")
             for k in (*_MUTABLE, "asset_type_id"):
                 if k in cleaned.provided:
                     setattr(existing, k, data[k])
@@ -213,16 +261,18 @@ def import_rows(db: Session, rows: list[dict], operator_id: int | None) -> dict:
             if data.get("department_id"):
                 existing.department_id = data["department_id"]
             asset = existing
+            db.flush()  # 后面的行要能按新序列号查到它
             updated += 1
         else:
             asset = Asset(**data)
-            asset.asset_code = code or generate_asset_code(db, cleaned.prefix)
+            asset.asset_code = _usable_code(db, code, cleaned)
             asset.created_by = operator_id
             db.add(asset)
             db.flush()
             created += 1
 
         touched.append(asset)
+        written[asset.id] = row
         if cleaned.warnings:
             warnings.append({
                 "asset_code": asset.asset_code,

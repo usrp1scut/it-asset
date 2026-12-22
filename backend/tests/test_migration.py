@@ -14,6 +14,8 @@ from app.modules.assets.migration import (
 from app.modules.assets.models import AssetClass, AssetStatus
 from openpyxl import Workbook
 
+from tests.helpers import scrap_asset
+
 
 def test_clean_serial():
     assert clean_serial("无") == (None, None)
@@ -21,6 +23,12 @@ def test_clean_serial():
     assert clean_serial("无,临时编号gw-1") == (None, "gw-1")
     assert clean_serial("无，临时编号x99-1") == (None, "x99-1")
     assert clean_serial("C02ZK5XAGD7M") == ("C02ZK5XAGD7M", None)
+    # 占位写法都算没有序列号,否则填了同样占位词的设备会被当成同一台
+    for blank in ("N/A", "n/a", "NA", "N.A.", "-", "—", "/", "None", "暂无", "未知", "待补充"):
+        assert clean_serial(blank) == (None, None), blank
+    # 真序列号里带横杠、斜杠或含 NA 的不能误伤
+    for real in ("SN-001/A", "NA1234", "0"):
+        assert clean_serial(real) == (real, None)
 
 
 def test_clean_type():
@@ -386,7 +394,118 @@ def test_issues_derived_filterable_and_self_clearing():
     c = client.post("/api/assets", json={
         "asset_class": "personal", "prefix": "PC", "serial_number": sn_scrap,
     }, headers=h).json()
-    r = client.post(f"/api/assets/{c['asset_code']}/scrap", json={"reason": "坏了"}, headers=h)
-    assert r.status_code == 200, r.text
-    assert r.json()["issues"] == []
+    scrap_asset(client, h, c["asset_code"])
+    detail = client.get(f"/api/assets/{c['asset_code']}", headers=h).json()["asset"]
+    assert detail["status"] == "scrapped" and detail["issues"] == []
     assert hits("any", sn_scrap) == 0
+
+
+def _import_table(client, h, header: list[str], rows: list[list]) -> dict:
+    wb = Workbook()
+    wb.active.append(header)
+    for r in rows:
+        wb.active.append(r)
+    buf = io.BytesIO()
+    wb.save(buf)
+    r = client.post("/api/assets/import", files={"file": ("a.xlsx", buf.getvalue())}, headers=h)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+_COLS = ["资产编号", "类型", "品牌型号", "序列号", "状态"]
+
+
+def _found(client, h, q: str) -> list[dict]:
+    return client.get("/api/assets", params={"q": q, "size": 100}, headers=h).json()["items"]
+
+
+def _messages(summary: dict) -> str:
+    return " | ".join(m for w in summary["warnings"] for m in w["messages"])
+
+
+def test_import_placeholder_serials_stay_separate_assets():
+    """回归:三台序列号都填 N/A 的设备,以前会互相覆盖只剩一台。"""
+    import uuid
+
+    client, h = _client_admin()
+    tag = uuid.uuid4().hex[:8]
+    rows = [["", "PC", f"机器{i}-{tag}", "N/A", "闲置"] for i in range(3)]
+    s = _import_table(client, h, _COLS, rows)
+    assert (s["created"], s["updated"]) == (3, 0)
+    got = _found(client, h, tag)
+    assert len(got) == 3 and all(a["serial_number"] is None for a in got)
+
+
+def test_import_duplicate_serial_in_one_sheet_never_overwrites():
+    import uuid
+
+    client, h = _client_admin()
+    tag = uuid.uuid4().hex[:8]
+    sn = f"DUP-{tag}"
+    rows = [["", "PC", f"甲-{tag}", sn, "闲置"], ["", "PC", f"乙-{tag}", sn, "闲置"]]
+    s = _import_table(client, h, _COLS, rows)
+    assert (s["created"], s["updated"]) == (2, 0)
+    assert "重复" in _messages(s)
+    assert {a["brand_model"] for a in _found(client, h, tag)} == {f"甲-{tag}", f"乙-{tag}"}
+
+    # 同一张表再导一次:各自对回各自那台,既不覆盖也不越导越多
+    s = _import_table(client, h, _COLS, rows)
+    assert (s["created"], s["updated"]) == (0, 2)
+    assert {a["brand_model"] for a in _found(client, h, tag)} == {f"甲-{tag}", f"乙-{tag}"}
+
+
+def test_import_copied_row_with_same_code_gets_its_own_code():
+    """在导出的表里复制一行、只改序列号来加设备:原来那台不能被盖掉。"""
+    import uuid
+
+    client, h = _client_admin()
+    tag = uuid.uuid4().hex[:8]
+    code = f"K{tag[:5].upper()}-0001"
+    s = _import_table(client, h, _COLS, [
+        [code, "PC", f"原件-{tag}", f"SN1-{tag}", "闲置"],
+        [code, "PC", f"复制-{tag}", f"SN2-{tag}", "闲置"],
+        [code, "PC", f"复制-{tag}", f"SN2-{tag}", "闲置"],  # 完全相同的行只算一次
+    ])
+    assert (s["created"], s["updated"]) == (2, 0)
+    assert code in _messages(s) and "已跳过" in _messages(s)
+    by_model = {a["brand_model"]: a for a in _found(client, h, tag)}
+    assert by_model[f"原件-{tag}"]["asset_code"] == code
+    assert by_model[f"原件-{tag}"]["serial_number"] == f"SN1-{tag}"
+    assert by_model[f"复制-{tag}"]["asset_code"] != code
+
+
+def test_import_does_not_write_into_deleted_asset():
+    """回归:序列号/编号撞上已删除的资产时,以前报「更新成功」但台账里看不到。"""
+    import uuid
+
+    client, h = _client_admin()
+    tag = uuid.uuid4().hex[:8]
+    sn = f"DEL-{tag}"
+    old = client.post("/api/assets", json={
+        "asset_class": "personal", "prefix": "PC", "serial_number": sn,
+    }, headers=h).json()["asset_code"]
+    assert client.delete(f"/api/assets/{old}", headers=h).status_code == 200
+
+    s = _import_table(client, h, _COLS, [[old, "PC", f"重录-{tag}", sn, "闲置"]])
+    assert (s["created"], s["updated"]) == (1, 0)
+    assert old in _messages(s) and "已删除" in _messages(s)  # 旧编号还占着,换了新号
+    got = _found(client, h, sn)
+    assert len(got) == 1 and got[0]["asset_code"] != old
+
+
+def test_import_cannot_scrap_an_existing_asset():
+    """报废要双人复核,不能靠导入一张写着「已报废」的表绕过去。"""
+    import uuid
+
+    client, h = _client_admin()
+    tag = uuid.uuid4().hex[:8]
+    code = client.post("/api/assets", json={
+        "asset_class": "personal", "prefix": "PC", "brand_model": f"在册-{tag}",
+    }, headers=h).json()["asset_code"]
+    s = _import_table(client, h, _COLS, [
+        [code, "PC", f"在册-{tag}", "", "已报废"],
+        ["", "PC", f"历史-{tag}", "", "已报废"],  # 新建时照旧:历史台账里本来就报废了的
+    ])
+    assert "报废申请" in _messages(s)
+    status = {a["brand_model"]: a["status"] for a in _found(client, h, tag)}
+    assert status == {f"在册-{tag}": "idle", f"历史-{tag}": "scrapped"}

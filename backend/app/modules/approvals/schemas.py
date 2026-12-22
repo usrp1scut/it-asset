@@ -2,7 +2,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.modules.approvals.models import ApprovalStatus, RequestType
 
@@ -27,7 +27,7 @@ class AutoRuleIn(BaseModel):
 
 class RequestItem(BaseModel):
     sku_id: int
-    qty: int
+    qty: int = Field(ge=0)  # 0 = 加了又减掉的行,提交时丢弃
 
 
 class CreateRequestIn(BaseModel):

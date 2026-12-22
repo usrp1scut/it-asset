@@ -33,9 +33,9 @@ settings = get_settings()
 async def lifespan(_app: FastAPI):
     # Refuse to boot prod with a placeholder JWT secret (forgeable tokens).
     validate_prod_settings(settings)
-    if not settings.app_debug and not settings.lark_verification_token:
+    if not (settings.app_debug or settings.lark_verification_token or settings.lark_encrypt_key):
         logging.getLogger(__name__).warning(
-            "LARK_VERIFICATION_TOKEN 为空 — /api/lark/webhook 将接受无签名请求"
+            "LARK_VERIFICATION_TOKEN 为空 — /api/lark/webhook 将拒绝所有请求(长连接不受影响)"
         )
     # First-run admin bootstrap from env (idempotent) + ensure the 奖品 (prize)
     # category exists (re-created here if it was ever deleted).

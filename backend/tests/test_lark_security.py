@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 
+import pytest
 from app.config import Settings
 from app.lark import security
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -55,3 +56,20 @@ def test_encrypted_payload_decoded(monkeypatch):
     body = json.dumps({"encrypt": _encrypt(inner, "EK")}).encode()
     out = security.process_webhook({}, body)
     assert out["challenge"] == "abc"
+
+
+def test_unconfigured_webhook_refused_outside_debug(monkeypatch):
+    """回归:生产没配 token 时,以前任何人都能伪造卡片回调批准申请。"""
+    forged = json.dumps({"action": {"value": {"approval_id": 1, "decision": "approve"}}}).encode()
+
+    def use(**kw):
+        cfg = {"lark_verification_token": "", "lark_encrypt_key": "", **kw}
+        monkeypatch.setattr(security, "get_settings", lambda: Settings(**cfg))
+
+    use(app_debug=False)
+    with pytest.raises(security.WebhookAuthError):
+        security.process_webhook({}, forged)
+    use(app_debug=True)  # 本地开发照旧放行
+    assert security.process_webhook({}, forged)["action"]
+    use(app_debug=False, lark_verification_token="VT")
+    assert security.process_webhook({}, b'{"token": "VT"}')["token"] == "VT"

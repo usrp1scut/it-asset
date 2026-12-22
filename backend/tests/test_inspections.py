@@ -48,3 +48,40 @@ def test_inspection_remind_targets_pending_owners():
     # A closed task can't be reminded.
     assert client.post(f"/api/inspections/{tid}/close", headers=admin).status_code == 200
     assert client.post(f"/api/inspections/{tid}/remind", headers=admin).status_code == 409
+
+
+def test_confirm_only_by_holder_or_manager_and_while_open():
+    admin, _ = _login("it_admin")
+    holder_h, holder = _login("employee")
+    other_h, _ = _login("employee")
+    finance_h, _ = _login("finance")
+    pc = _type_id(admin, "PC")
+    code = client.post(
+        "/api/assets", json={"asset_type_id": pc, "brand_model": "盘点机"}, headers=admin
+    ).json()["asset_code"]
+    client.post(f"/api/assets/{code}/assign", json={"user_id": holder["id"]}, headers=admin)
+    tid = client.post(
+        "/api/inspections", json={"name": f"确认权限{uuid.uuid4().hex[:4]}"}, headers=admin,
+    ).json()["id"]
+
+    def confirm(h, status):
+        return client.post(
+            f"/api/inspections/{tid}/items/{code}/confirm", json={"status": status}, headers=h
+        ).status_code
+
+    def current():
+        items = client.get(f"/api/inspections/{tid}", headers=admin).json()["items"]
+        return next(i["confirm_status"] for i in items if i["asset_code"] == code)
+
+    # 不是自己名下的资产,又没有盘点管理权限 → 不能改
+    assert confirm(other_h, "mismatch") == 403
+    assert confirm(finance_h, "mismatch") == 403
+    assert current() == "pending"
+    # 持有人可以确认自己的,盘点管理员可以改任何一项
+    assert confirm(holder_h, "ok") == 200 and current() == "ok"
+    assert confirm(admin, "mismatch") == 200 and current() == "mismatch"
+    # 任务关闭后结果定格,谁都不能再改
+    client.post(f"/api/inspections/{tid}/close", headers=admin)
+    assert confirm(holder_h, "ok") == 409
+    assert confirm(admin, "ok") == 409
+    assert current() == "mismatch"

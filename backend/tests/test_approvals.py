@@ -116,8 +116,9 @@ def test_lark_webhook_url_verification():
 def test_apply_card_decision_shared_path():
     from app.db import SessionLocal
     from app.modules.approvals import service
+    from app.modules.users.models import User
 
-    admin, _ = _login("it_admin")
+    admin, admin_user = _login("it_admin")
     emp_h, _ = _login("employee")
     sid = _stocked_sku(admin, 3)
     rid = client.post(
@@ -129,12 +130,15 @@ def test_apply_card_decision_shared_path():
 
     db = SessionLocal()
     try:
-        assert service.apply_card_decision(db, rid, "approve") is True
+        op = f"ou_{uuid.uuid4().hex[:10]}"
+        db.get(User, admin_user["id"]).lark_open_id = op
+        db.commit()
+        assert service.apply_card_decision(db, rid, "approve", op) is True
         # idempotent: already decided -> no-op
-        assert service.apply_card_decision(db, rid, "reject") is False
+        assert service.apply_card_decision(db, rid, "reject", op) is False
         # unknown / malformed -> no-op
-        assert service.apply_card_decision(db, 999999999, "approve") is False
-        assert service.apply_card_decision(db, rid, "bogus") is False
+        assert service.apply_card_decision(db, 999999999, "approve", op) is False
+        assert service.apply_card_decision(db, rid, "bogus", op) is False
     finally:
         db.close()
 
@@ -330,3 +334,127 @@ def test_card_decision_attributes_operator():
     assert row["approver_name"] == mgr["name"]  # the real operator, not "first user"
     assert "Lark 卡片操作" in (row["decision_note"] or "")
     assert "未识别" not in row["decision_note"]
+
+
+def _available(h, sid: int) -> int:
+    rows = client.get("/api/skus", headers=h).json()["items"]
+    return next(s for s in rows if s["id"] == sid)["available"]
+
+
+def _approved(admin, emp_h, items: list[dict]) -> int:
+    client.put("/api/approvals/auto-rule", json={"enabled": False}, headers=admin)
+    rid = client.post(
+        "/api/m/requests",
+        json={"request_type": "consumable", "items": items, "reason": "x"}, headers=emp_h,
+    ).json()["id"]
+    assert client.post(f"/api/approvals/{rid}/approve", headers=admin).status_code == 200
+    return rid
+
+
+def test_fulfill_is_all_or_nothing():
+    """回归:一项缺货时前面的物品已经扣了库存,重试又扣一遍。"""
+    admin, _ = _login("it_admin")
+    emp_h, _ = _login("employee")
+    plenty, scarce = _stocked_sku(admin, 10), _stocked_sku(admin, 1)
+    rid = _approved(admin, emp_h, [{"sku_id": plenty, "qty": 2}, {"sku_id": scarce, "qty": 5}])
+    for _ in range(2):
+        r = client.post(f"/api/approvals/{rid}/fulfill", headers=admin)
+        assert r.status_code == 409 and "库存不足" in r.json()["detail"]
+        assert (_available(admin, plenty), _available(admin, scarce)) == (10, 1)
+    assert client.get("/api/m/me", headers=emp_h).json()["issues"] == []
+
+    # 补货后再发:各扣一次
+    client.post("/api/inventory/receive", json={"sku_id": scarce, "quantity": 4}, headers=admin)
+    assert client.post(f"/api/approvals/{rid}/fulfill", headers=admin).status_code == 200
+    assert (_available(admin, plenty), _available(admin, scarce)) == (8, 0)
+
+
+def test_concurrent_fulfill_deducts_once():
+    """回归:连点两下「发放」会扣两次库存。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    admin, _ = _login("it_admin")
+    emp_h, _ = _login("employee")
+    sid = _stocked_sku(admin, 50)
+    for n in range(1, 6):
+        rid = _approved(admin, emp_h, [{"sku_id": sid, "qty": 1}])
+        with ThreadPoolExecutor(4) as ex:
+            codes = list(ex.map(
+                lambda _, r=rid: client.post(
+                    f"/api/approvals/{r}/fulfill", headers=admin
+                ).status_code,
+                range(4),
+            ))
+        assert sorted(codes) == [200, 409, 409, 409]
+        assert _available(admin, sid) == 50 - n
+
+
+def test_fulfill_without_location_is_a_clear_409():
+    admin, _ = _login("it_admin")
+    emp_h, _ = _login("employee")
+    cat = client.post("/api/item-categories",
+                      json={"name": "无库位", "code": uuid.uuid4().hex[:8].upper()},
+                      headers=admin).json()["id"]
+    sku = client.post("/api/skus", json={"category_id": cat, "name": "无库位物品"},
+                      headers=admin).json()["id"]
+    rid = _approved(admin, emp_h, [{"sku_id": sku, "qty": 1}])
+    r = client.post(f"/api/approvals/{rid}/fulfill", headers=admin)
+    assert r.status_code == 409 and "无库位物品" in r.json()["detail"]
+
+
+def test_request_quantity_zero_dropped_negative_refused():
+    from app.db import SessionLocal
+    from app.modules.approvals.models import ApprovalRequest
+
+    admin, _ = _login("it_admin")
+    emp_h, _ = _login("employee")
+    a, b = _stocked_sku(admin, 5), _stocked_sku(admin, 5)
+    body = {"request_type": "consumable", "reason": "x",
+            "items": [{"sku_id": a, "qty": 100}, {"sku_id": b, "qty": -99}]}
+    assert client.post("/api/m/requests", json=body, headers=emp_h).status_code == 422
+
+    # 加了又减到 0 的行不进申请单
+    body["items"] = [{"sku_id": a, "qty": 1}, {"sku_id": b, "qty": 0}]
+    req = client.post("/api/m/requests", json=body, headers=emp_h).json()
+    assert [i["sku_id"] for i in req["items"]] == [a]
+
+    # 以前提交的单子里可能已经存着 0 的行,也要发得出去
+    rid = _approved(admin, emp_h, [{"sku_id": a, "qty": 1}])
+    db = SessionLocal()
+    try:
+        row = db.get(ApprovalRequest, rid)
+        row.payload_json = {**row.payload_json,
+                            "items": [{"sku_id": a, "qty": 1}, {"sku_id": b, "qty": 0}]}
+        db.commit()
+    finally:
+        db.close()
+    assert client.post(f"/api/approvals/{rid}/fulfill", headers=admin).status_code == 200
+    assert (_available(admin, a), _available(admin, b)) == (4, 5)
+
+
+def test_card_decision_needs_a_real_approver():
+    """回归:操作人对不上时,以前会记到第一个管理员名下照样批准。"""
+    from app.db import SessionLocal
+    from app.modules.approvals import service
+    from app.modules.users.models import User, UserStatus
+
+    admin, _ = _login("it_admin")
+    emp_h, emp = _login("employee")
+    _, left = _login("manager")
+    client.put("/api/approvals/auto-rule", json={"enabled": False}, headers=admin)
+    rid = _submit(emp_h, _stocked_sku(admin, 5))["id"]
+
+    db = SessionLocal()
+    try:
+        emp_oid, left_oid = (f"ou_{uuid.uuid4().hex[:10]}" for _ in range(2))
+        db.get(User, emp["id"]).lark_open_id = emp_oid
+        gone = db.get(User, left["id"])
+        gone.lark_open_id, gone.status = left_oid, UserStatus.inactive
+        db.commit()
+        for oid in (None, "ou_nobody", emp_oid, left_oid):
+            assert service.apply_card_decision(db, rid, "approve", oid) is False, oid
+    finally:
+        db.close()
+    row = next(r for r in client.get("/api/approvals?scope=all", headers=admin).json()
+               if r["id"] == rid)
+    assert row["status"] == "pending" and row["approver_name"] is None

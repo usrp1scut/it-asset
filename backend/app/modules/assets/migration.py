@@ -4,6 +4,7 @@
 warnings 当场提示,不卡门(PRD §3.2)。
 """
 
+import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
@@ -110,8 +111,16 @@ def clean_type(raw) -> tuple[AssetClass, str, bool]:
     return AssetClass.personal, "OTH", True
 
 
+# 「没有序列号」的各种写法(去掉标点、转小写后比较)。认漏一个,填了同样占位词的
+# 设备就会被当成同一台。
+_NO_SERIAL = {
+    "", "na", "none", "null", "nil", "unknown", "tbd",
+    "暂无", "没有", "未知", "不详", "待补", "待补充", "待填", "待定", "待查",
+}
+
+
 def clean_serial(raw) -> tuple[str | None, str | None]:
-    """返回 (serial_number, legacy_code)。'无'→None;'无,临时编号X'→legacy=X。"""
+    """返回 (serial_number, legacy_code)。'无'、'N/A'、'-' →None;'无,临时编号X'→legacy=X。"""
     s = _s(raw)
     if not s:
         return None, None
@@ -120,6 +129,8 @@ def clean_serial(raw) -> tuple[str | None, str | None]:
         if "临时编号" in s:
             legacy = s.split("临时编号", 1)[1].strip(" ，,、:：")
             return None, legacy or None
+        return None, None
+    if re.sub(r"[\W_]+", "", s).lower() in _NO_SERIAL:
         return None, None
     return s, None
 

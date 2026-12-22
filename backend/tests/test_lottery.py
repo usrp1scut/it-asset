@@ -507,3 +507,27 @@ def test_ensure_prize_category_recreates_when_missing():
         assert prize_category(db) is not None
     finally:
         db.close()
+
+
+def test_lottery_concurrent_stock_out_deducts_once():
+    """回归:两次发放同时到达时,以前会扣两份奖品。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    admin, _ = _login("it_admin")
+    _make_lark_users(3)
+    for _ in range(3):
+        prize = _make_sku(code="GIFT", available=10)
+        did = client.post(
+            "/api/lottery/draws",
+            json={"name": f"并发{uuid.uuid4().hex[:6]}", "winner_count": 2, "prize_sku_id": prize},
+            headers=admin,
+        ).json()["id"]
+        with ThreadPoolExecutor(4) as ex:
+            codes = list(ex.map(
+                lambda _, d=did: client.post(
+                    f"/api/lottery/draws/{d}/confirm-stock-out", headers=admin
+                ).status_code,
+                range(4),
+            ))
+        assert sorted(codes) == [200, 400, 400, 400]
+        assert _avail(prize) == 8

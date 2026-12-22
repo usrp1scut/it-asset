@@ -3,6 +3,8 @@ import uuid
 from app.main import app
 from fastapi.testclient import TestClient
 
+from tests.helpers import scrap_asset
+
 client = TestClient(app)
 
 
@@ -517,7 +519,7 @@ def test_asset_ownership_changes_follow_the_seat():
     code2, _ = _asset(h, tid)
     client.post(f"/api/assets/{code2}/assign", json={"user_id": alice["id"]}, headers=h)
     assert _seat_of_asset(h, mid, code2) == "A01"
-    client.post(f"/api/assets/{code2}/scrap", json={"reason": "测试报废"}, headers=h)
+    scrap_asset(client, h, code2)
     assert _seat_of_asset(h, mid, code2) is None
     assert _loc(h, code2) is None
 

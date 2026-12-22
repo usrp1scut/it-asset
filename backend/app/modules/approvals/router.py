@@ -21,7 +21,7 @@ from app.modules.inventory.service import InsufficientStock
 from app.modules.users.models import Role, User
 
 router = APIRouter(tags=["approvals"])
-approver = require_roles(Role.manager, Role.it_admin)
+approver = require_roles(*service.APPROVER_ROLES)
 it_admin = require_roles(Role.it_admin, Role.procurement)
 
 
@@ -145,7 +145,7 @@ def submit_request(
     body: CreateRequestIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)
 ):
     payload = {
-        "items": [i.model_dump() for i in body.items],
+        "items": [i.model_dump() for i in body.items if i.qty > 0],
         "reason": body.reason,
         "urgency": body.urgency,
         "deliver_to": body.deliver_to,
@@ -251,9 +251,9 @@ def fulfill(req_id: int, db: Session = Depends(get_db), user: User = Depends(it_
 async def lark_webhook(request: Request, db: Session = Depends(get_db)):
     """Handles Lark URL verification and interactive-card approve/reject.
 
-    Signature / encrypt / verification-token are checked by process_webhook
-    when configured. Idempotent: re-delivered callbacks for an already-decided
-    request are no-ops.
+    Signature / encrypt / verification-token are checked by process_webhook;
+    outside debug mode an unconfigured webhook refuses everything. Idempotent:
+    re-delivered callbacks for an already-decided request are no-ops.
     """
     raw = await request.body()
     headers = {k.lower(): v for k, v in request.headers.items()}

@@ -13,12 +13,17 @@ from app.modules.approvals.models import (
     RequestType,
 )
 from app.modules.inventory.models import Sku
-from app.modules.inventory.service import InsufficientStock, issue
-from app.modules.users.models import Role, User
+from app.modules.inventory.service import InsufficientStock, stage_issue
+from app.modules.users.models import Role, User, UserStatus
 
 
 class ApprovalError(ValueError):
     pass
+
+
+# Who may decide a request — shared by the approve/reject endpoints and the
+# Lark card callback, so the two paths can't drift apart.
+APPROVER_ROLES = (Role.manager, Role.it_admin)
 
 
 def get_auto_rule(db: Session) -> AutoApprovalRule:
@@ -99,7 +104,9 @@ def create_request(
 
 
 def _load(db: Session, req_id: int) -> ApprovalRequest:
-    req = db.get(ApprovalRequest, req_id)
+    """Load a request locked FOR UPDATE, so its status can't change between the
+    caller's check and its commit (double-click, two admins at once)."""
+    req = db.get(ApprovalRequest, req_id, with_for_update=True, populate_existing=True)
     if req is None:
         raise ApprovalError("申请不存在")
     return req
@@ -144,6 +151,7 @@ def batch_decide(
             fn(db, rid, operator, note)
             done += 1
         except ApprovalError:
+            db.rollback()  # release the row lock taken by _load
             skipped += 1
     return {"done": done, "skipped": skipped}
 
@@ -155,22 +163,36 @@ def list_all(db: Session) -> list[ApprovalRequest]:
 
 
 def fulfill(db: Session, req_id: int, operator: User) -> ApprovalRequest:
-    """IT 发放。耗材类自动扣库存(并发安全,见 inventory.service)。"""
+    """IT 发放。耗材类自动扣库存(并发安全,见 inventory.service)。
+
+    扣库存和置「已完成」在同一个事务里:任何一项发不出去就整单回滚,一件都不扣,
+    重试才不会把前面的物品再扣一遍。
+    """
     req = _load(db, req_id)
     if req.status != ApprovalStatus.approved:
         raise ApprovalError(f"当前状态 {req.status} 不可发放")
 
     if req.request_type == RequestType.consumable:
-        for item in req.payload_json.get("items", []):
-            issue(
-                db,
-                sku_id=item["sku_id"],
-                quantity=item["qty"],
-                user_id=req.requester_id,
-                location_id=None,
-                operator_id=operator.id,
-                remark=f"审批发放 {req.request_no}",
-            )
+        # 旧申请里可能存着数量为 0 的行,跳过;按 sku_id 固定顺序加锁,两张单同时
+        # 发放时不会互相等死
+        items = [it for it in req.payload_json.get("items", []) if it["qty"] != 0]
+        for item in sorted(items, key=lambda it: it["sku_id"]):
+            try:
+                stage_issue(
+                    db,
+                    sku_id=item["sku_id"],
+                    quantity=item["qty"],
+                    user_id=req.requester_id,
+                    location_id=None,
+                    operator_id=operator.id,
+                    remark=f"审批发放 {req.request_no}",
+                )
+            except ValueError as e:  # 含 InsufficientStock
+                db.rollback()
+                sku = db.get(Sku, item["sku_id"])
+                msg = f"「{sku.name if sku else item['sku_id']}」{e};整单未发放,库存未扣"
+                kind = InsufficientStock if isinstance(e, InsufficientStock) else ApprovalError
+                raise kind(msg) from e
     # asset 类:IT 在资产台账手工分配,这里仅置完成
     req.status = ApprovalStatus.fulfilled
     req.fulfilled_by = operator.id
@@ -207,10 +229,9 @@ def apply_card_decision(
     Shared by the HTTP webhook and the WebSocket long-connection client.
     Idempotent: returns False (no-op) for unknown or already-decided requests.
 
-    The card callback carries the operator's open_id — resolve it so the
-    decision is attributed to the real approver. Falls back to the first
-    admin (then any user) so an unmatched operator still doesn't drop the
-    decision, with the uncertainty recorded in decision_note.
+    The card callback carries the operator's open_id. It must resolve to an
+    active user who may approve in the app too — anyone else (unknown, left,
+    or without an approver role) is a no-op, never attributed to an admin.
     """
     if decision not in ("approve", "reject"):
         return False
@@ -220,23 +241,25 @@ def apply_card_decision(
         return False
     if req is None or req.status != ApprovalStatus.pending:
         return False
-    operator = (
-        db.scalar(select(User).where(User.lark_open_id == operator_open_id))
-        if operator_open_id
-        else None
+    if not operator_open_id:
+        return False
+    operator = db.scalar(
+        select(User).where(
+            User.lark_open_id == operator_open_id,
+            User.status == UserStatus.active,
+            User.deleted_at.is_(None),
+            User.role.in_([*APPROVER_ROLES, Role.sys_admin]),
+        )
     )
-    note = "Lark 卡片操作"
-    if operator is None:
-        operator = db.scalar(
-            select(User)
-            .where(User.role.in_([Role.it_admin, Role.sys_admin]))
-            .order_by(User.id)
-            .limit(1)
-        ) or db.scalar(select(User).order_by(User.id).limit(1))
-        note = "Lark 卡片操作(操作人未识别,记为系统管理员)"
     if operator is None:
         return False
-    (approve if decision == "approve" else reject)(db, req.id, operator, note=note)
+    try:
+        (approve if decision == "approve" else reject)(
+            db, req.id, operator, note="Lark 卡片操作"
+        )
+    except ApprovalError:  # decided by someone else in the meantime
+        db.rollback()
+        return False
     return True
 
 
