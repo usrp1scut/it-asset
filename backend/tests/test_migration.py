@@ -509,3 +509,129 @@ def test_import_cannot_scrap_an_existing_asset():
     assert "报废申请" in _messages(s)
     status = {a["brand_model"]: a["status"] for a in _found(client, h, tag)}
     assert status == {f"在册-{tag}": "idle", f"历史-{tag}": "scrapped"}
+
+
+def _sheet_case():
+    """两台在册资产 + 导入/查询小工具。"""
+    import uuid
+
+    client, h = _client_admin()
+    tag = uuid.uuid4().hex[:8]
+
+    def add(name: str, serial: str | None = None) -> str:
+        return client.post("/api/assets", json={
+            "asset_class": "personal", "prefix": "PC", "brand_model": f"{name}-{tag}",
+            "serial_number": serial and f"{serial}-{tag}",
+        }, headers=h).json()["asset_code"]
+
+    def load(*rows) -> dict:
+        """行:(编号, 名称, 序列号)"""
+        return _import_table(client, h, _COLS, [
+            [code, "PC", f"{name}-{tag}", serial and f"{serial}-{tag}", "闲置"]
+            for code, name, serial in rows
+        ])
+
+    def ledger() -> dict[str, tuple]:
+        def cut(v):
+            return v and v.removesuffix(f"-{tag}")
+        return {a["asset_code"]: (cut(a["brand_model"]), cut(a["serial_number"]))
+                for a in _found(client, h, tag)}
+
+    return client, h, add, load, ledger
+
+
+def test_import_mistyped_serial_does_not_touch_the_other_asset():
+    """回归:0002 那行序列号误填成 0001 的,以前 0001 被改掉、还多出一台。"""
+    _, _, add, load, ledger = _sheet_case()
+    a, b = add("A", "X"), add("B", "Y")
+    s = load((b, "B改", "X"), (a, "A", "X"))
+    assert (s["created"], s["updated"]) == (0, 2)
+    assert ledger() == {a: ("A", "X"), b: ("B改", "Y")}
+    assert a in _messages(s) and "请核对" in _messages(s)
+    # 0001 不在表里也一样
+    s = load((b, "B改", "X"))
+    assert ledger() == {a: ("A", "X"), b: ("B改", "Y")}
+    # 新编号的行误填了别人的序列号:单独建档,不动原来那台
+    new = f"{b}-9"
+    s = load((new, "C", "X"), (a, "A", "X"))
+    assert (s["created"], s["updated"]) == (1, 1) and "重复" in _messages(s)
+    assert ledger() == {a: ("A", "X"), b: ("B改", "Y"), new: ("C", "X")}
+
+
+def test_import_can_swap_two_serials():
+    _, _, add, load, ledger = _sheet_case()
+    a, b = add("A", "X"), add("B", "Y")
+    s = load((a, "A", "Y"), (b, "B", "X"))
+    assert s["warnings"] == []
+    assert ledger() == {a: ("A", "Y"), b: ("B", "X")}
+
+
+def test_import_repeated_row_leaves_the_twin_serial_alone():
+    """回归:两台同序列号,表里重复的行以前会写到另一台上。"""
+    _, _, add, load, ledger = _sheet_case()
+    a, b = add("A", "X"), add("B", "X")
+    s = load((a, "A", "X"), (a, "A", "X"))
+    assert (s["created"], s["updated"]) == (0, 1) and "已跳过" in _messages(s)
+    assert ledger() == {a: ("A", "X"), b: ("B", "X")}
+    # 不完全相同的重复行也不行:单独建档
+    s = load((a, "A", "X"), (a, "A2", "X"))
+    assert (s["created"], s["updated"]) == (1, 1)
+    got = ledger()
+    assert got[a] == ("A", "X") and got[b] == ("B", "X") and len(got) == 3
+
+
+def test_import_row_with_wrong_code_follows_its_serial():
+    """复制行忘了改编号,但序列号是另一台在册资产的:更新那一台,并说明编号没用上。"""
+    _, _, add, load, ledger = _sheet_case()
+    a, b = add("A", "X"), add("B", "Y")
+    for rows in ([(a, "A", "X"), (a, "B改", "Y")], [(a, "B改", "Y"), (a, "A", "X")]):
+        s = load(*rows)
+        assert (s["created"], s["updated"]) == (0, 2)
+        assert ledger() == {a: ("A", "X"), b: ("B改", "Y")}
+        assert b in _messages(s)
+
+
+def test_reimport_without_serial_does_not_pile_up():
+    """回归:没有序列号、编号又被占用的行,以前每导一次就多建一台。"""
+    client, h, add, load, ledger = _sheet_case()
+    gone, kept = add("显示器"), add("原件")
+    assert client.delete(f"/api/assets/{gone}", headers=h).status_code == 200
+    rows = [(gone, "显示器", None), (kept, "原件", None), (kept, "复制", None)]
+    s = load(*rows)
+    assert (s["created"], s["updated"]) == (2, 1)
+    first = ledger()
+    assert first[kept] == ("原件", None) and len(first) == 3
+    for _ in range(2):
+        s = load(*rows)
+        assert (s["created"], s["updated"], s["warnings"]) == (0, 3, [])
+        assert ledger() == first
+    # 换号的那台把表里的原编号记在旧编号里
+    olds = {a["legacy_code"] for a in _found(client, h, "显示器") if a["asset_code"] in first}
+    assert gone in olds
+    # 之后在系统里补了序列号,再导旧表仍认得出
+    monitor = next(c for c, v in first.items() if v[0] == "显示器")
+    r = client.put(f"/api/assets/{monitor}", json={"serial_number": f"补录-{gone}"}, headers=h)
+    assert r.status_code == 200 and r.json()["serial_number"] == f"补录-{gone}"
+    assert load(*rows)["created"] == 0
+    # 同编号的另一型号不会写到它头上
+    s = load((gone, "另一台", None))
+    assert s["created"] == 1 and ledger()[monitor][0] == "显示器"
+
+
+def test_reimport_keeps_the_rows_own_legacy_code():
+    client, h, add, _, ledger = _sheet_case()
+    gone = add("旧机")
+    client.delete(f"/api/assets/{gone}", headers=h)
+    name = f"带旧编号-{gone}"
+    rows = [[gone, "PC", name, "", "闲置", "gw-7"]]
+    for created in (1, 0, 0):
+        s = _import_table(client, h, [*_COLS, "旧编号"], rows)
+        assert s["created"] == created
+    got = [a for a in _found(client, h, gone) if a["brand_model"] == name]
+    assert [a["legacy_code"] for a in got] == ["gw-7"]
+
+
+def test_import_identical_rows_without_code_or_serial_are_separate_devices():
+    _, _, _, load, ledger = _sheet_case()
+    s = load(("", "同款显示器", None), ("", "同款显示器", None))
+    assert s["created"] == 2 and len(ledger()) == 2

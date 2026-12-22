@@ -10,9 +10,9 @@
 #   - frontend = built static served by nginx, which also reverse-proxies /api
 #   - restart policies + log size caps
 #
-# Intranet HTTP UAT phase: Lark 免登 服务端硬要求 https,所以登录走
-# /api/auth/dev-login(需 .env 里 APP_DEBUG=true)。接上 https 域名后
-# 把 APP_DEBUG 关掉,并把域名加进 Lark 可信域名 / 重定向 URL,免登恢复。
+# .env 里 APP_DEBUG 必须是 false,内网试用也一样:设成 true,任何人填个邮箱就能以
+# 任意身份登录(/api/auth/dev-login),没配 token 的 /api/lark/webhook 也会接受伪造的审批。
+# 登录用邮箱密码(INITIAL_ADMIN_*)或 Lark 免登,配置见 DEPLOY.md。
 
 name: it-asset-prod
 

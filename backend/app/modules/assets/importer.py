@@ -151,23 +151,80 @@ def _apply_type(cleaned: CleanedRow, types: _TypeIndex) -> None:
         cleaned.provided.add("asset_class")
 
 
-def _match_live(db: Session, serial: str | None, code: str | None) -> list[Asset]:
-    """这一行可能对应的在册资产(已删除的不算),最像的排前面:序列号优先于编号。"""
-    hits: list[Asset] = []
-    if serial:
-        hits = list(db.scalars(
-            select(Asset)
-            .where(Asset.serial_number == serial, Asset.deleted_at.is_(None))
-            .order_by(Asset.id)
+class _Matcher:
+    """判断一行对应哪台在册资产(已删除的不算)。
+
+    编号优先,对不上再看序列号;一台资产在一次导入里只认一行。编号出现在表里的
+    资产只由写着那个编号的行来更新,别的行序列号填错了也碰不到它。
+    """
+
+    def __init__(self, db: Session, cleaned_rows: list[CleanedRow]):
+        self.db = db
+        self.written: set[int] = set()  # 本次导入已经写过的资产
+        # 表里出现的编号 → 写着它的那些行填的序列号
+        self.sheet_serials: dict[str, set[str]] = {}
+        for c in cleaned_rows:
+            if c.data["asset_code"]:
+                serials = self.sheet_serials.setdefault(c.data["asset_code"], set())
+                if c.data["serial_number"]:
+                    serials.add(c.data["serial_number"])
+
+    def _live(self, *where) -> list[Asset]:
+        return list(self.db.scalars(
+            select(Asset).where(Asset.deleted_at.is_(None), *where).order_by(Asset.id)
         ))
-        hits.sort(key=lambda a: a.asset_code != code)  # 同序列号的几台里,编号也对得上的优先
-    if code:
-        by_code = db.scalar(
-            select(Asset).where(Asset.asset_code == code, Asset.deleted_at.is_(None))
-        )
-        if by_code is not None and by_code not in hits:
-            hits.append(by_code)
-    return hits
+
+    def _free(self, a: Asset) -> bool:
+        return a.id not in self.written and a.asset_code not in self.sheet_serials
+
+    def find(self, cleaned: CleanedRow) -> Asset | None:
+        code, serial = cleaned.data["asset_code"], cleaned.data["serial_number"]
+        holder = None
+        if code:
+            taken = self.db.scalar(select(Asset).where(Asset.asset_code == code))
+            holder = taken if taken is not None and taken.deleted_at is None else None
+            if holder is not None and holder.id not in self.written:
+                # 几行写了同一个编号时,序列号对得上的那行才是它
+                sn = holder.serial_number
+                if not sn or sn == serial or sn not in self.sheet_serials[code]:
+                    return holder
+            if taken is not None:
+                again = self._recoded_before(cleaned)
+                if again is not None:
+                    return again
+        # 编号那台就是这个序列号:这一行说的是它,不能落到同序列号的另一台上
+        if not serial or (holder is not None and holder.serial_number == serial):
+            return None
+        hit = next((a for a in self._live(Asset.serial_number == serial) if self._free(a)), None)
+        if hit is not None and code:
+            cleaned.warn(f"资产编号「{code}」没用上:按序列号对上了 {hit.asset_code},更新的是那一台")
+        return hit
+
+    def _recoded_before(self, cleaned: CleanedRow) -> Asset | None:
+        """编号被占的行,以前导入时可能已经换新编号建过档(原编号记在旧编号里)。
+        序列号对得上才算;有一边没有序列号的,要型号也一样。"""
+        d = cleaned.data
+        serial = d["serial_number"]
+        olds = [c for c in (d["asset_code"], d["legacy_code"]) if c]
+        hits = [
+            a for a in self._live(Asset.legacy_code.in_(olds))
+            if self._free(a) and (
+                a.serial_number == serial if a.serial_number and serial
+                else a.brand_model == d["brand_model"]
+            )
+        ]
+        return min(hits, key=lambda a: a.serial_number != serial, default=None)
+
+    def serial_owner(self, serial: str, me: Asset | None = None) -> Asset | None:
+        """导入完仍会占着这个序列号的另一台在册资产。表里正要把它改成别的序列号的
+        不算,这样两台填反了的序列号可以在一张表里对调回来。"""
+        for a in self._live(Asset.serial_number == serial):
+            if a is me:
+                continue
+            planned = self.sheet_serials.get(a.asset_code)
+            if a.id in self.written or not planned or serial in planned:
+                return a
+        return None
 
 
 def _usable_code(db: Session, code: str | None, cleaned: CleanedRow) -> str:
@@ -178,7 +235,7 @@ def _usable_code(db: Session, code: str | None, cleaned: CleanedRow) -> str:
     if holder is None:
         return code
     new_code = generate_asset_code(db, cleaned.prefix)
-    why = "属于已删除的资产" if holder.deleted_at is not None else "和本表前面的行重复"
+    why = "属于已删除的资产" if holder.deleted_at is not None else "和本表其他行重复"
     cleaned.warn(f"资产编号「{code}」{why},已改用新编号 {new_code}")
     return new_code
 
@@ -192,12 +249,22 @@ def import_rows(db: Session, rows: list[dict], operator_id: int | None) -> dict:
     types = _TypeIndex(db)
     touched: list[Asset] = []
     warnings: list[dict] = []
-    # 本次导入已经写过的资产 → 写它的那一行。一台资产只认一行,后面撞上的行
-    # 另建一条,绝不覆盖前面的。
-    written: dict[int, dict] = {}
+    cleaned_rows = [clean_row(row) for row in rows]
+    matcher = _Matcher(db, cleaned_rows)
+    seen: dict[frozenset, Asset] = {}  # 已处理过的行 → 它写到的资产
 
-    for row in rows:
-        cleaned = clean_row(row)
+    for row, cleaned in zip(rows, cleaned_rows, strict=True):
+        code, serial = cleaned.data["asset_code"], cleaned.data["serial_number"]
+        row_key = frozenset(row.items())
+        # 编号、序列号都没有的相同行不算重复:可能就是几台一样的设备
+        if (code or serial) and row_key in seen:
+            same = seen[row_key]
+            warnings.append({
+                "asset_code": same.asset_code,
+                "brand_model": same.brand_model,
+                "messages": ["这一行和前面的行完全相同,已跳过"],
+            })
+            continue
         _apply_type(cleaned, types)
         data = cleaned.data
 
@@ -216,21 +283,8 @@ def import_rows(db: Session, rows: list[dict], operator_id: int | None) -> dict:
             else:
                 unmatched.append(f"部门「{data['department_name']}」没匹配上")
 
-        code = data.pop("asset_code", None)
-
-        serial = data.get("serial_number")
-        hits = _match_live(db, serial, code)
-        existing = next((a for a in hits if a.id not in written), None)
-        if existing is None and hits:
-            if any(written[a.id] == row for a in hits):
-                warnings.append({
-                    "asset_code": hits[0].asset_code,
-                    "brand_model": hits[0].brand_model,
-                    "messages": ["这一行和前面的行完全相同,已跳过"],
-                })
-                continue
-            if serial and any(a.serial_number == serial for a in hits):
-                cleaned.warn(f"序列号「{serial}」和本表前面的行重复,已单独建档")
+        existing = matcher.find(cleaned)
+        data.pop("asset_code")
 
         # 基础设施的责任人/部门本来就是自由文本,对不上通讯录不用提示。
         cls = (data["asset_class"] if existing is None or "asset_class" in cleaned.provided
@@ -253,6 +307,13 @@ def import_rows(db: Session, rows: list[dict], operator_id: int | None) -> dict:
             ):
                 cleaned.provided.discard("status")
                 cleaned.warn("在册资产不能靠导入报废,状态未改;请走报废申请(双人复核)")
+            if serial and serial != existing.serial_number:
+                owner = matcher.serial_owner(serial, existing)
+                if owner is not None:
+                    cleaned.provided.discard("serial_number")
+                    cleaned.warn(
+                        f"序列号「{serial}」是 {owner.asset_code} 的,这台的序列号没有改,请核对"
+                    )
             for k in (*_MUTABLE, "asset_type_id"):
                 if k in cleaned.provided:
                     setattr(existing, k, data[k])
@@ -264,15 +325,22 @@ def import_rows(db: Session, rows: list[dict], operator_id: int | None) -> dict:
             db.flush()  # 后面的行要能按新序列号查到它
             updated += 1
         else:
+            owner = matcher.serial_owner(serial) if serial else None
+            if owner is not None:
+                cleaned.warn(f"序列号「{serial}」和 {owner.asset_code} 重复,已单独建档")
             asset = Asset(**data)
             asset.asset_code = _usable_code(db, code, cleaned)
+            if code and asset.asset_code != code:
+                # 记下表里的原编号,同一张表再导时才认得回这一台
+                asset.legacy_code = asset.legacy_code or code
             asset.created_by = operator_id
             db.add(asset)
             db.flush()
             created += 1
 
         touched.append(asset)
-        written[asset.id] = row
+        matcher.written.add(asset.id)
+        seen[row_key] = asset
         if cleaned.warnings:
             warnings.append({
                 "asset_code": asset.asset_code,

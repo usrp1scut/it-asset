@@ -1,3 +1,4 @@
+import time
 import uuid
 
 from app.main import app
@@ -458,3 +459,83 @@ def test_card_decision_needs_a_real_approver():
     row = next(r for r in client.get("/api/approvals?scope=all", headers=admin).json()
                if r["id"] == rid)
     assert row["status"] == "pending" and row["approver_name"] is None
+
+
+def test_refused_decision_releases_the_row_lock_at_once():
+    """回归:报「不可审批」时锁还留着,要等请求收尾才放。"""
+    import pytest
+    from app.db import SessionLocal
+    from app.modules.approvals import service
+    from app.modules.approvals.models import ApprovalRequest
+    from app.modules.users.models import User
+    from sqlalchemy import select
+
+    admin, admin_user = _login("it_admin")
+    emp_h, _ = _login("employee")
+    rid = _approved(admin, emp_h, [{"sku_id": _stocked_sku(admin, 5), "qty": 1}])
+    assert client.post(f"/api/approvals/{rid}/fulfill", headers=admin).status_code == 200
+
+    db, other = SessionLocal(), SessionLocal()
+    try:
+        op = db.get(User, admin_user["id"])
+        for act in (service.approve, service.reject, service.fulfill):
+            with pytest.raises(service.ApprovalError, match="当前状态 fulfilled 不可"):
+                act(db, rid, op)
+            other.scalar(  # 锁没放的话这里立刻报错
+                select(ApprovalRequest).where(ApprovalRequest.id == rid)
+                .with_for_update(nowait=True)
+            )
+            other.rollback()
+    finally:
+        db.close()
+        other.close()
+
+
+def test_webhook_waiting_for_a_lock_does_not_freeze_the_app():
+    """回归:回调在事件循环里等行锁,期间整个后端都没有响应。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.db import SessionLocal
+    from app.modules.approvals.models import ApprovalRequest
+    from app.modules.users.models import User
+    from sqlalchemy import select, text
+
+    admin, admin_user = _login("it_admin")
+    emp_h, _ = _login("employee")
+    client.put("/api/approvals/auto-rule", json={"enabled": False}, headers=admin)
+    rid = _submit(emp_h, _stocked_sku(admin, 5))["id"]
+    oid = f"ou_{uuid.uuid4().hex[:10]}"
+    holder = SessionLocal()
+    try:
+        holder.get(User, admin_user["id"]).lark_open_id = oid
+        holder.commit()
+        # with 语句让所有请求共用一个事件循环,和真实服务一样
+        with TestClient(app) as shared, ThreadPoolExecutor(2) as ex:
+            holder.scalar(
+                select(ApprovalRequest).where(ApprovalRequest.id == rid).with_for_update()
+            )
+            try:
+                hook = ex.submit(shared.post, "/api/lark/webhook", json={
+                    "open_id": oid,
+                    "action": {"value": {"approval_id": rid, "decision": "approve"}},
+                })
+                waiting = text(
+                    "select count(*) from pg_stat_activity where wait_event_type = 'Lock'"
+                )
+                for _ in range(100):  # 等回调真的卡在锁上
+                    with SessionLocal() as s:
+                        if s.scalar(waiting):
+                            break
+                    time.sleep(0.05)
+                else:
+                    raise AssertionError("回调没有去等锁")
+                health = ex.submit(shared.get, "/health").result(timeout=5)
+                assert health.status_code == 200 and not hook.done()
+            finally:
+                holder.rollback()  # 放锁,回调随即完成
+            assert hook.result(timeout=10).json() == {"ok": True}
+    finally:
+        holder.close()
+    row = next(r for r in client.get("/api/approvals?scope=all", headers=admin).json()
+               if r["id"] == rid)
+    assert row["status"] == "approved"

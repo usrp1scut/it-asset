@@ -355,8 +355,8 @@ export default function AssetDrawer({
         </>
       )}
       {a.status !== 'scrapped' && (
-        <Button danger disabled={a.scrap_candidate} onClick={() => setScrapOpen(true)}>
-          {a.scrap_candidate ? '报废申请进行中' : '申请报废'}
+        <Button danger disabled={data?.scrap_open} onClick={() => setScrapOpen(true)}>
+          {data?.scrap_open ? '报废申请进行中' : '申请报废'}
         </Button>
       )}
       </div>

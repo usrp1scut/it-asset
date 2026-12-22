@@ -188,27 +188,40 @@ def confirm_item(
     user: User = Depends(get_current_user),
 ):
     """Confirm an item (or flag a mismatch) while the task is open: inspection
-    managers for any asset, an employee only for one they hold."""
+    managers for any asset, an employee only for one they hold — and never over
+    a result someone else recorded. Changing a recorded result is audited."""
     asset = db.scalar(select(Asset).where(Asset.asset_code == asset_code))
     if asset is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "asset not found")
     item = db.scalar(
         select(InspectionItem).where(
             InspectionItem.task_id == task_id, InspectionItem.asset_id == asset.id
-        )
+        ).with_for_update()
     )
     if item is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "inspection item not found")
-    if asset.owner_user_id != user.id and not has_perm(db, user, "inspections", "manage"):
+    manager = has_perm(db, user, "inspections", "manage")
+    if not manager and asset.owner_user_id != user.id:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "只能确认自己名下的资产")
     task = db.get(InspectionTask, task_id)
     if task.status != InspectionStatus.open:
         raise HTTPException(status.HTTP_409_CONFLICT, "盘点任务已关闭,不能再修改结果")
+    recorded = item.confirm_status != ConfirmStatus.pending
+    if recorded and not manager and item.confirmed_by != user.id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "这项已有盘点结果,要修改请联系 IT")
+    before = {
+        "status": item.confirm_status.value, "remark": item.remark, "by": item.confirmed_by,
+    }
     item.confirm_status = body.status
     item.confirmed_by = user.id
     item.confirmed_at = datetime.now(UTC)
     item.remark = body.remark
     db.commit()
+    if recorded:
+        write_audit(db, actor_user_id=user.id, action="inspection.revise",
+                    resource_type="asset", resource_id=asset_code,
+                    payload={"task_id": task_id, "before": before,
+                             "after": {"status": body.status.value, "remark": body.remark}})
     return {"asset_code": asset_code, "confirm_status": item.confirm_status.value}
 
 

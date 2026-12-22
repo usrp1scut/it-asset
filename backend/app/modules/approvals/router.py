@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -272,7 +273,10 @@ async def lark_webhook(request: Request, db: Session = Depends(get_db)):
         body.get("open_id")
         or ((body.get("event") or {}).get("operator") or {}).get("open_id")
     )
-    service.apply_card_decision(
+    # May wait for a row lock — never on the event loop, or every other request
+    # (including the one holding the lock) stalls with it.
+    await run_in_threadpool(
+        service.apply_card_decision,
         db, action.get("approval_id"), action.get("decision"),
         operator_open_id=operator_open_id,
     )

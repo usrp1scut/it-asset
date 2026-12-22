@@ -53,6 +53,8 @@ export interface AssetDetail {
   accessories: Accessory[]
   receipt_state: '' | 'pending' | 'acknowledged'
   receipt_ack_at: string | null
+  /** 有进行中的报废申请(scrap_candidate 只是候选标记,不代表已申请) */
+  scrap_open: boolean
 }
 
 export interface AssetListResponse {

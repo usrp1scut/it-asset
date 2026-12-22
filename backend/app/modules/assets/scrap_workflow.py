@@ -1,7 +1,8 @@
 """报废处置工作流(Phase 2):申请→审批→处置→资产 scrapped。
 
 资产状态在 disposed 阶段才真正翻 scrapped(复用既有 service.scrap)。
-之前都停在原态;`Asset.scrap_candidate=True` 仅作"进行中"标识。
+之前都停在原态。提交时会顺带打上 `Asset.scrap_candidate`,但那个标记也会来自导入备注
+或手工勾选;是否真有进行中的申请以 open_request 为准。
 """
 
 from datetime import UTC, datetime
@@ -24,19 +25,23 @@ class IllegalScrapTransition(Exception):
     pass
 
 
+def open_request(db: Session, asset_id: int) -> ScrapRequest | None:
+    """这台资产进行中(待审批 / 已批准待处置)的报废申请。"""
+    open_states = (ScrapRequestStatus.pending, ScrapRequestStatus.approved)
+    return db.scalar(
+        select(ScrapRequest).where(
+            ScrapRequest.asset_id == asset_id,
+            ScrapRequest.status.in_(open_states),
+        ).limit(1)
+    )
+
+
 def submit_request(
     db: Session, asset: Asset, proposer_id: int, reason: str
 ) -> ScrapRequest:
     if asset.status == AssetStatus.scrapped:
         raise IllegalScrapTransition("资产已报废")
-    open_states = (ScrapRequestStatus.pending, ScrapRequestStatus.approved)
-    existing = db.scalar(
-        select(ScrapRequest).where(
-            ScrapRequest.asset_id == asset.id,
-            ScrapRequest.status.in_(open_states),
-        )
-    )
-    if existing is not None:
+    if open_request(db, asset.id) is not None:
         raise IllegalScrapTransition("已有进行中的报废申请")
     req = ScrapRequest(
         asset_id=asset.id, proposer_id=proposer_id, reason=reason.strip(),

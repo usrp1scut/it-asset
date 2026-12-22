@@ -195,8 +195,7 @@ class DispositionMethod(enum.StrEnum):
 class ScrapRequest(Base):
     """报废处置工作流(Phase 2):申请 → 审批 → 处置 → 资产 scrapped。
 
-    资产状态在 disposed 阶段才真正翻 scrapped;之前都停留在原态,
-    `Asset.scrap_candidate=True` 标识"有进行中的报废申请"。
+    资产状态在 disposed 阶段才真正翻 scrapped;之前都停留在原态。
     """
 
     __tablename__ = "scrap_requests"

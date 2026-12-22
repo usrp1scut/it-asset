@@ -85,3 +85,47 @@ def test_confirm_only_by_holder_or_manager_and_while_open():
     assert confirm(holder_h, "ok") == 409
     assert confirm(admin, "ok") == 409
     assert current() == "mismatch"
+
+
+def test_holder_cannot_overwrite_a_managers_result():
+    """回归:IT 标了差异,持有人以前能直接调接口改回正常,且不留痕迹。"""
+    admin, admin_u = _login("it_admin")
+    holder_h, holder = _login("employee")
+    pc = _type_id(admin, "PC")
+    code = client.post(
+        "/api/assets", json={"asset_type_id": pc, "brand_model": "盘点机"}, headers=admin
+    ).json()["asset_code"]
+    client.post(f"/api/assets/{code}/assign", json={"user_id": holder["id"]}, headers=admin)
+    tid = client.post(
+        "/api/inspections", json={"name": f"覆盖{uuid.uuid4().hex[:4]}"}, headers=admin,
+    ).json()["id"]
+
+    def confirm(h, status, remark=None):
+        return client.post(
+            f"/api/inspections/{tid}/items/{code}/confirm",
+            json={"status": status, "remark": remark}, headers=h,
+        ).status_code
+
+    def result():
+        items = client.get(f"/api/inspections/{tid}", headers=admin).json()["items"]
+        it = next(i for i in items if i["asset_code"] == code)
+        return it["confirm_status"], it["remark"]
+
+    # 自己先确认的,自己还能改
+    assert confirm(holder_h, "ok") == 200 and confirm(holder_h, "mismatch", "屏幕坏了") == 200
+    # IT 核对之后就定了
+    assert confirm(admin, "mismatch", "序列号对不上") == 200
+    for status in ("ok", "pending", "mismatch"):
+        assert confirm(holder_h, status) == 403
+    assert result() == ("mismatch", "序列号对不上")
+    assert confirm(admin, "ok") == 200 and result() == ("ok", None)
+
+    # 改动过的结果在操作日志里查得到改前改后;第一次确认不算改动
+    logs = client.get("/api/audit-logs", params={"size": 100}, headers=admin).json()["items"]
+    mine = [x for x in logs if x["action"] == "inspection.revise" and x["resource_id"] == code]
+    assert len(mine) == 3
+    last = max(mine, key=lambda x: x["id"])
+    assert last["payload"]["before"] == {
+        "status": "mismatch", "remark": "序列号对不上", "by": admin_u["id"],
+    }
+    assert last["payload"]["after"] == {"status": "ok", "remark": None}

@@ -253,6 +253,8 @@ class AssetDetailOut(BaseModel):
     # Current holder's 领用确认 state: "" (no card sent) | "pending" | "acknowledged"
     receipt_state: str = ""
     receipt_ack_at: datetime | None = None
+    # 有进行中的报废申请。别用 scrap_candidate 代替:它也会来自导入备注或手工勾选
+    scrap_open: bool = False
 
 
 class AssignIn(BaseModel):

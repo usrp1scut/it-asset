@@ -152,3 +152,27 @@ def test_dispose_already_scrapped_asset_only_records_disposal():
         f"/api/scrap-requests/{rid}/dispose", json={"disposition_method": "recycle"}, headers=b_h,
     )
     assert r.status_code == 200 and r.json()["status"] == "disposed"
+
+
+def test_detail_tells_open_request_from_candidate_marker():
+    """回归:备注里有「报废」字样、并没申请过的资产,电脑端按钮以前显示「申请进行中」点不了。"""
+    a_h, _ = _login("it_admin")
+    b_h, _ = _login("it_admin")
+    code = _create_asset(a_h)["asset_code"]
+    client.put(f"/api/assets/{code}", json={"scrap_candidate": True}, headers=a_h)
+
+    def detail():
+        d = client.get(f"/api/assets/{code}", headers=a_h).json()
+        return d["asset"]["scrap_candidate"], d["scrap_open"]
+
+    assert detail() == (True, False)
+    rid = client.post(
+        f"/api/assets/{code}/scrap-request", json={"reason": "旧"}, headers=a_h,
+    ).json()["id"]
+    assert detail() == (True, True)
+    client.post(f"/api/scrap-requests/{rid}/approve", json={}, headers=b_h)
+    assert detail() == (True, True)  # 已批准待处置,仍算进行中
+    client.post(
+        f"/api/scrap-requests/{rid}/dispose", json={"disposition_method": "recycle"}, headers=b_h,
+    )
+    assert detail()[1] is False

@@ -103,19 +103,21 @@ def create_request(
     return req
 
 
-def _load(db: Session, req_id: int) -> ApprovalRequest:
-    """Load a request locked FOR UPDATE, so its status can't change between the
-    caller's check and its commit (double-click, two admins at once)."""
+def _load(db: Session, req_id: int, expected: ApprovalStatus, verb: str) -> ApprovalRequest:
+    """Load a request locked FOR UPDATE and check it is still in `expected`, so
+    its status can't change before the caller commits (double-click, two admins
+    at once). A refusal rolls back first: the lock must not outlive the error
+    and wait for the request's teardown."""
     req = db.get(ApprovalRequest, req_id, with_for_update=True, populate_existing=True)
-    if req is None:
-        raise ApprovalError("申请不存在")
-    return req
+    if req is not None and req.status == expected:
+        return req
+    msg = "申请不存在" if req is None else f"当前状态 {req.status} 不可{verb}"
+    db.rollback()
+    raise ApprovalError(msg)
 
 
 def approve(db: Session, req_id: int, operator: User, note: str | None = None) -> ApprovalRequest:
-    req = _load(db, req_id)
-    if req.status != ApprovalStatus.pending:
-        raise ApprovalError(f"当前状态 {req.status} 不可审批")
+    req = _load(db, req_id, ApprovalStatus.pending, "审批")
     req.status = ApprovalStatus.approved
     req.decided_by = operator.id
     req.decided_at = func.now()
@@ -127,9 +129,7 @@ def approve(db: Session, req_id: int, operator: User, note: str | None = None) -
 
 
 def reject(db: Session, req_id: int, operator: User, note: str | None = None) -> ApprovalRequest:
-    req = _load(db, req_id)
-    if req.status != ApprovalStatus.pending:
-        raise ApprovalError(f"当前状态 {req.status} 不可审批")
+    req = _load(db, req_id, ApprovalStatus.pending, "审批")
     req.status = ApprovalStatus.rejected
     req.decided_by = operator.id
     req.decided_at = func.now()
@@ -151,7 +151,6 @@ def batch_decide(
             fn(db, rid, operator, note)
             done += 1
         except ApprovalError:
-            db.rollback()  # release the row lock taken by _load
             skipped += 1
     return {"done": done, "skipped": skipped}
 
@@ -168,9 +167,7 @@ def fulfill(db: Session, req_id: int, operator: User) -> ApprovalRequest:
     扣库存和置「已完成」在同一个事务里:任何一项发不出去就整单回滚,一件都不扣,
     重试才不会把前面的物品再扣一遍。
     """
-    req = _load(db, req_id)
-    if req.status != ApprovalStatus.approved:
-        raise ApprovalError(f"当前状态 {req.status} 不可发放")
+    req = _load(db, req_id, ApprovalStatus.approved, "发放")
 
     if req.request_type == RequestType.consumable:
         # 旧申请里可能存着数量为 0 的行,跳过;按 sku_id 固定顺序加锁,两张单同时
@@ -258,7 +255,6 @@ def apply_card_decision(
             db, req.id, operator, note="Lark 卡片操作"
         )
     except ApprovalError:  # decided by someone else in the meantime
-        db.rollback()
         return False
     return True
 

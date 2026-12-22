@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from app.core.audit import write_audit
 from app.core.storage import get_object, put_object, remove_object
 from app.deps import get_db
-from app.modules.assets import importer, labels, service
+from app.modules.assets import importer, labels, scrap_workflow, service
 from app.modules.assets.models import Asset, AssetClass, AssetType
 from app.modules.assets.schemas import (
     AccessoryOut,
@@ -94,6 +94,7 @@ def _detail(db: Session, code: str) -> AssetDetailOut:
         accessories=[AccessoryOut.model_validate(x) for x in service.accessories(db, asset.id)],
         receipt_state=receipt_state,
         receipt_ack_at=receipt_ack_at,
+        scrap_open=scrap_workflow.open_request(db, asset.id) is not None,
     )
 
 

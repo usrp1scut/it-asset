@@ -60,6 +60,7 @@ const ACTION_CN: Record<string, string> = {
   'scrap.approve': '报废批准',
   'scrap.reject': '报废拒绝',
   'scrap.dispose': '报废处置',
+  'inspection.revise': '修改盘点结果',
   'user.role_change': '角色变更',
   'users.sync': '通讯录同步',
 }
